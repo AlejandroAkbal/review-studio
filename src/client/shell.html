@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Review Studio</title>
+  <link rel="stylesheet" href="/__review/assets/shell.css">
+</head>
+<body>
+  <header class="topbar" aria-label="Review controls">
+    <div class="topbar-left">
+      <a href="/__review" class="brand-lockup" title="All targets & review inbox">
+        <svg class="icon-brand" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="2.25" y="3.25" width="15.5" height="13.5" rx="3.25" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M6.5 3.5v13" stroke="currentColor" stroke-width="1.5"/>
+          <circle cx="12.5" cy="10" r="2" fill="currentColor"/>
+        </svg>
+        <span id="target-title" class="target-title">Review</span>
+      </a>
+      <select id="target-select" class="target-select" aria-label="Switch review target" hidden></select>
+      <div id="variant-tabs" class="segmented" role="tablist" aria-label="Version"></div>
+      <button type="button" id="compare-btn" class="tool-btn desktop-only" aria-pressed="false" title="Compare two versions side by side (S)">
+        <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="2.5" y="3.5" width="6.5" height="13" rx="1.6" stroke="currentColor" stroke-width="1.6"/>
+          <rect x="11" y="3.5" width="6.5" height="13" rx="1.6" stroke="currentColor" stroke-width="1.6"/>
+        </svg>
+        <span>Side by side</span>
+      </button>
+    </div>
+
+    <div class="topbar-center">
+      <div class="route-bar">
+        <button type="button" id="nav-back" class="icon-btn" aria-label="Back" title="Back">
+          <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M12.5 4.75L7.25 10l5.25 5.25" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <select id="page-select" class="page-select" aria-label="Jump to page" hidden></select>
+        <span id="route-display" class="route-text" title="Current page path">/</span>
+        <button type="button" id="nav-reload" class="icon-btn" aria-label="Reload page" title="Reload page">
+          <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M15.75 10a5.75 5.75 0 1 1-1.45-3.82M15.75 4.5v2.75H13" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="topbar-right desktop-only">
+      <button type="button" id="checklist-btn" class="tool-btn" aria-pressed="false" title="Review checklist" hidden>
+        <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M4.5 6.25 6.25 8l3-3.25M11.5 6.5h4.25M4.5 13.25 6.25 15l3-3.25M11.5 13.5h4.25" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span id="checklist-badge">Checklist</span>
+      </button>
+      <div id="size-group" class="segmented" role="group" aria-label="Viewport size"></div>
+    </div>
+  </header>
+
+  <aside id="checklist-drawer" class="checklist-drawer" aria-label="Review checklist" hidden>
+    <div class="checklist-head">
+      <strong>Review Checklist</strong>
+      <button type="button" id="checklist-close" class="icon-btn" aria-label="Close checklist">
+        <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M5.5 5.5 14.5 14.5M14.5 5.5 5.5 14.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+    <ul id="checklist-list" class="checklist-list"></ul>
+  </aside>
+
+  <main id="stage" class="stage" aria-label="Preview stage">
+    <section id="pane-compare" class="pane" data-slot="compare" hidden>
+      <div class="pane-head">
+        <span id="pane-compare-label" class="pane-label">Live Site</span>
+        <span id="pane-compare-dims" class="pane-dims">393px</span>
+      </div>
+      <div class="frame-shell">
+        <div id="pane-compare-loader" class="frame-loader" aria-hidden="true">
+          <div class="loader-bar"></div>
+        </div>
+        <iframe id="frame-compare" class="site-frame" title="Baseline preview"></iframe>
+      </div>
+    </section>
+
+    <section id="pane-primary" class="pane" data-slot="primary">
+      <div class="pane-head">
+        <span id="pane-primary-label" class="pane-label">Preview</span>
+        <span id="pane-primary-dims" class="pane-dims">393px</span>
+      </div>
+      <div class="frame-shell">
+        <div id="pane-primary-loader" class="frame-loader" aria-hidden="true">
+          <div class="loader-bar"></div>
+        </div>
+        <iframe id="frame-primary" class="site-frame" title="Primary preview"></iframe>
+      </div>
+    </section>
+  </main>
+
+  <canvas id="draw-canvas" class="draw-canvas" aria-label="Annotation drawing canvas"></canvas>
+
+  <div id="draw-tools" class="floating-bar" role="toolbar" aria-label="Drawing options" hidden>
+    <div id="color-swatches" class="swatch-group" role="group" aria-label="Ink color">
+      <button type="button" class="swatch" data-color="#ef4444" aria-pressed="true" aria-label="Red ink" style="--sw:#ef4444"></button>
+      <button type="button" class="swatch" data-color="#f59e0b" aria-pressed="false" aria-label="Amber ink" style="--sw:#f59e0b"></button>
+      <button type="button" class="swatch" data-color="#38bdf8" aria-pressed="false" aria-label="Sky ink" style="--sw:#38bdf8"></button>
+      <button type="button" class="swatch" data-color="#f8fafc" aria-pressed="false" aria-label="White ink" style="--sw:#f8fafc"></button>
+    </div>
+    <button type="button" id="btn-undo" class="pill-btn pill-subtle" title="Undo last stroke (Ctrl+Z)" disabled>
+      <span>Undo</span>
+    </button>
+    <button type="button" id="btn-clear" class="pill-btn pill-subtle" title="Clear drawing strokes" disabled>
+      <span>Clear ink</span>
+    </button>
+  </div>
+
+  <form id="note-popover" class="note-popover" hidden>
+    <input type="text" id="note-input" class="note-input" placeholder="Add timestamped note (Enter to save)…" maxlength="400" autocomplete="off">
+    <button type="submit" class="pill-btn pill-primary">Save</button>
+    <button type="button" id="note-cancel" class="pill-btn pill-cancel">Close</button>
+  </form>
+
+  <div id="retry-bar" class="floating-bar" role="alert" hidden>
+    <span id="retry-label" class="retry-label">Upload failed — recording preserved.</span>
+    <button type="button" id="btn-retry-send" class="pill-btn pill-primary">Retry Send</button>
+    <button type="button" id="btn-download-backup" class="pill-btn pill-subtle">Download Backup</button>
+    <button type="button" id="btn-discard-backup" class="pill-btn pill-cancel">Discard</button>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <div id="review-dock" class="review-dock" role="region" aria-label="Review recorder">
+    <button type="button" id="btn-start" class="pill-btn pill-primary">
+      <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <rect x="7" y="2.75" width="6" height="9.25" rx="3" stroke="currentColor" stroke-width="1.7"/>
+        <path d="M4.5 9.75a5.5 5.5 0 0 0 11 0M10 15.25v2.25M7.25 17.5h5.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+      </svg>
+      <span>Start Review</span>
+    </button>
+
+    <button type="button" id="btn-start-silent" class="pill-btn pill-subtle" title="Review with clicks, drawings, and text notes without microphone">
+      <span>Silent</span>
+    </button>
+
+    <div id="rec-status" class="rec-status" hidden>
+      <span class="rec-dot" aria-hidden="true"></span>
+      <span id="rec-time" class="rec-time">0:00</span>
+      <canvas id="wave-canvas" class="wave-canvas" width="44" height="14" aria-label="Live microphone level"></canvas>
+      <span id="rec-mode-badge" class="rec-mode-badge" hidden>Silent</span>
+      <span id="rec-paused-badge" class="rec-paused-badge" hidden>Paused</span>
+      <span id="rec-count" class="rec-count" title="Recorded events">0</span>
+    </div>
+
+    <button type="button" id="btn-pause" class="pill-btn pill-subtle" aria-pressed="false" title="Pause or resume (Space)" hidden>
+      <svg id="icon-pause" class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <rect x="5.5" y="4" width="3.25" height="12" rx="1" fill="currentColor"/>
+        <rect x="11.25" y="4" width="3.25" height="12" rx="1" fill="currentColor"/>
+      </svg>
+      <svg id="icon-resume" class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true" hidden>
+        <path d="M6.25 4.5 15.5 10l-9.25 5.5V4.5Z" fill="currentColor"/>
+      </svg>
+      <span id="btn-pause-label">Pause</span>
+    </button>
+
+    <button type="button" id="btn-note" class="pill-btn pill-subtle" aria-pressed="false" title="Add text note (N)" hidden>
+      <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <path d="M4.5 4.5h11v8.25L12.75 15.5H4.5v-11Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+        <path d="M7.25 8h5.5M7.25 11h3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+      </svg>
+      <span>Note</span>
+    </button>
+
+    <button type="button" id="btn-draw" class="pill-btn pill-subtle" aria-pressed="false" title="Draw annotations (D)" hidden>
+      <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <path d="M13.85 3.4a1.85 1.85 0 0 1 2.62 2.62l-9.2 9.2-3.52.9.9-3.52 9.2-9.2Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>
+      </svg>
+      <span>Draw</span>
+    </button>
+
+    <button type="button" id="btn-stop" class="pill-btn pill-send" title="Finish recording and send review" hidden>
+      <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <path d="M4.5 10.5 8.25 14.25 15.5 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span><span class="sr-mobile">Finish &amp; </span>Send</span>
+    </button>
+
+    <button type="button" id="btn-cancel" class="pill-btn pill-cancel" aria-label="Cancel and discard review" title="Cancel and discard review" hidden>
+      <svg class="icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <path d="M5.5 5.5 14.5 14.5M14.5 5.5 5.5 14.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+      </svg>
+      <span>Cancel</span>
+    </button>
+  </div>
+
+  <script>window.__REVIEW_STUDIO_BOOT__ = /*__BOOT_JSON__*/{};</script>
+  <script type="module" src="/__review/assets/shell.js"></script>
+</body>
+</html>

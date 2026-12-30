@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Review Studio</title>
+  <link rel="stylesheet" href="/__review/assets/index.css">
+</head>
+<body>
+  <header class="hub-header">
+    <div class="hub-header-inner">
+      <div class="hub-brand">
+        <svg class="icon-brand" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="2.25" y="3.25" width="15.5" height="13.5" rx="3.25" stroke="currentColor" stroke-width="1.6"/>
+          <path d="M6.5 3.5v13" stroke="currentColor" stroke-width="1.5"/>
+          <circle cx="12.5" cy="10" r="2" fill="currentColor"/>
+        </svg>
+        <h1>Review Studio</h1>
+        <span id="hub-version" class="meta-badge"></span>
+      </div>
+      <div class="hub-live" title="Live updates connected">
+        <span id="sse-dot" class="live-dot"></span>
+        <span id="sse-label">Live</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="hub-main">
+    <section class="hub-section" aria-labelledby="targets-heading">
+      <div class="section-head">
+        <h2 id="targets-heading">Targets</h2>
+        <span id="targets-count" class="muted"></span>
+      </div>
+      <div id="targets-grid" class="targets-grid"></div>
+      <p id="targets-empty" class="empty-note" hidden>
+        No review targets registered yet. Start with <code>npx review-studio serve http://localhost:3000</code> or register one via MCP / <code>POST /__review/api/targets</code>.
+      </p>
+    </section>
+
+    <section class="hub-section" aria-labelledby="reviews-heading">
+      <div class="section-head">
+        <h2 id="reviews-heading">Review Inbox</h2>
+        <div class="filter-bar" role="group" aria-label="Filter reviews">
+          <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">All</button>
+          <button type="button" class="filter-btn" data-filter="open" aria-pressed="false">Open</button>
+          <button type="button" class="filter-btn" data-filter="resolved" aria-pressed="false">Resolved</button>
+        </div>
+      </div>
+      <div id="reviews-list" class="reviews-list"></div>
+      <p id="reviews-empty" class="empty-note" hidden>No reviews yet.</p>
+    </section>
+  </main>
+
+  <script>window.__HUB_BOOT__ = /*__HUB_BOOT__*/{};</script>
+  <script type="module" src="/__review/assets/index.js"></script>
+</body>
+</html>

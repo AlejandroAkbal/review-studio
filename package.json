@@ -1,0 +1,53 @@
+{
+  "name": "review-studio",
+  "version": "1.0.0",
+  "description": "Hackable, local-first visual & voice review proxy for AI agents. Review live dev servers, static builds, HTML, images, SVGs, and Markdown side-by-side with synced voice, CSS selectors, drawings, CLI, and MCP.",
+  "license": "MIT",
+  "author": "Alejandro Akbal",
+  "type": "module",
+  "bin": {
+    "review-studio": "./src/cli.mjs"
+  },
+  "exports": {
+    ".": "./src/server/app.mjs",
+    "./config": "./src/core/config.mjs",
+    "./reviews": "./src/core/review-store.mjs",
+    "./hooks": "./src/core/hooks.mjs",
+    "./mcp": "./src/mcp/server.mjs"
+  },
+  "files": [
+    "src",
+    "plugins",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "ai-agents",
+    "mcp",
+    "design-review",
+    "ui-review",
+    "voice-feedback",
+    "visual-diff",
+    "annotations",
+    "developer-tools"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node ./src/cli.mjs serve",
+    "mcp": "node ./src/cli.mjs mcp",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.19.0",
+    "@medv/finder": "^4.0.2",
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "@zumer/snapdom": "^3.11.1",
+    "hono": "^4.12.0",
+    "markdown-it": "^14.1.0",
+    "perfect-freehand": "^1.2.3",
+    "zod": "^4.6.7"
+  }
+}

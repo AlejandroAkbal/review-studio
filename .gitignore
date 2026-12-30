@@ -1,0 +1,11 @@
+node_modules/
+.review-studio/
+.review-studio-token
+reviews/
+previews/
+targets.json
+webhook.json
+.env
+*.secret
+*.log
+.DS_Store

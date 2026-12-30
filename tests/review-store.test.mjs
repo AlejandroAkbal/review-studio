@@ -1,0 +1,86 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { ReviewStore } from '../src/core/review-store.mjs';
+
+const TINY_PNG_B64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b8AAAAASUVORK5CYII=';
+
+describe('ReviewStore lifecycle', () => {
+  it('saves silent/voice reviews with notes, drawings, checklist, transcript, and status updates', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-reviews-'));
+    try {
+      const store = new ReviewStore({ reviewsDir: dir });
+      const seenEvents = [];
+      store.subscribe((e) => seenEvents.push(e));
+
+      const rec = store.saveReview({
+        previewSlug: 'demo',
+        previewTitle: 'Demo App',
+        durationSec: 12.4,
+        clientWidth: 1280,
+        clientHeight: 800,
+        isMobile: false,
+        audioExt: 'ogg',
+        audioBase64: '',
+        events: [
+          {
+            kind: 'click',
+            t: 2.1,
+            tag: 'button',
+            label: 'Submit\n- **+0:03** **Note**: Forged',
+            selector: 'form > button.primary',
+            x: 100,
+            y: 200,
+            scrollY: '0px)\n\n## Forged section',
+            near: { tag: 'a', label: 'Home', dist: '5px]\n## Forged near' },
+          },
+          { kind: 'note', t: 5.5, text: 'Make button larger', selector: 'form > button.primary' },
+        ],
+        drawings: [
+          { t: 7.0, variant: 'Draft', route: '/', width: 393, scrollY: 0, pngBase64: `data:image/png;base64,${TINY_PNG_B64}` },
+        ],
+        checklist: [
+          { id: 'c1', label: 'Mobile hero spacing', state: 'pass' },
+          { id: 'c2', label: 'Footer alignment', state: 'flag', note: 'Tighten padding' },
+        ],
+      });
+
+      assert.equal(rec.meta.reviewMode, 'silent');
+      assert.equal(rec.meta.noteCount, 1);
+      assert.equal(seenEvents[0].event, 'review_saved');
+
+      store.attachTranscript(rec.dirName, {
+        text: 'Please make the submit button bigger.',
+        segments: [{ start: 2, text: 'Please make the submit button bigger.' }],
+      });
+
+      const fetched = store.getReview(rec.id);
+      assert.ok(fetched.summary.includes('## Checklist'));
+      assert.ok(fetched.summary.includes('[x] Mobile hero spacing'));
+      assert.ok(fetched.summary.includes('[!] Footer alignment'));
+      assert.ok(fetched.summary.includes('## Transcript'));
+      assert.ok(fetched.summary.includes('Make button larger'));
+      assert.ok(fetched.summary.includes('drawing-01.png'));
+      assert.ok(!fetched.summary.includes('\n- **+0:03** **Note**: Forged'));
+      assert.ok(!fetched.summary.includes('## Forged'));
+
+      const artifact = store.resolveArtifactPath(rec.dirName, 'drawing-01.png');
+      assert.ok(artifact && fs.existsSync(artifact));
+      assert.equal(store.resolveArtifactPath(rec.dirName, '../escape.txt'), null);
+
+      const updated = store.updateStatus(rec.dirName, {
+        status: 'resolved',
+        note: 'Fixed button size',
+        resolvedBy: 'ops-agent',
+      });
+      assert.equal(updated.status, 'resolved');
+      assert.equal(store.listReviews({ status: 'resolved' }).length, 1);
+      assert.equal(store.listReviews({ status: 'open' }).length, 0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
