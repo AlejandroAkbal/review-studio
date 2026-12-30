@@ -11,7 +11,7 @@ Use Review Studio whenever you want fast, high-bandwidth human feedback on anyth
 
 1. Start the Review Studio server (once per workspace/machine):
    ```bash
-   npx review-studio serve --data-dir ./.review-studio --port 19433
+   npx github:AlejandroAkbal/review-studio serve --data-dir ./.review-studio --port 19433
    ```
    For phone/remote microphone support over HTTPS, expose the control plane (`19433`), primary preview (`19434` -> `8443`), and compare preview (`19436` -> `8444`) privately via Tailscale Serve (`tailscale serve --bg 19433`, `tailscale serve --bg --https=8443 19434`, `tailscale serve --bg --https=8444 19436`).
 
@@ -21,7 +21,7 @@ Use Review Studio whenever you want fast, high-bandwidth human feedback on anyth
      "mcpServers": {
        "review-studio": {
          "command": "npx",
-         "args": ["-y", "review-studio", "mcp", "--data-dir", "./.review-studio", "--studio-url", "http://127.0.0.1:19433"]
+         "args": ["-y", "github:AlejandroAkbal/review-studio", "mcp", "--data-dir", "./.review-studio", "--studio-url", "http://127.0.0.1:19433"]
        }
      }
    }
@@ -49,7 +49,7 @@ Use Review Studio whenever you want fast, high-bandwidth human feedback on anyth
 2. **Share the returned `reviewUrl`** with the human.
    - For CLI-only agents, block until the human submits with:
      ```bash
-     npx review-studio reviews wait --server http://127.0.0.1:19433 --slug my-app
+     npx github:AlejandroAkbal/review-studio reviews wait --server http://127.0.0.1:19433 --slug my-app
      ```
    - Or attach `--webhook-url` / `--on-review` to wake your agent automatically.
 

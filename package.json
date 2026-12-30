@@ -4,6 +4,14 @@
   "description": "Hackable, local-first visual & voice review proxy for AI agents. Review live dev servers, static builds, HTML, images, SVGs, and Markdown side-by-side with synced voice, CSS selectors, drawings, CLI, and MCP.",
   "license": "MIT",
   "author": "Alejandro Akbal",
+  "homepage": "https://github.com/AlejandroAkbal/review-studio#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AlejandroAkbal/review-studio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/AlejandroAkbal/review-studio/issues"
+  },
   "type": "module",
   "bin": {
     "review-studio": "./src/cli.mjs"
