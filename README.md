@@ -120,7 +120,7 @@ Add Review Studio to your agent's MCP configuration:
 | `remove_target` | Remove a target by slug. |
 | `list_reviews` | List saved reviews newest-first, filtered by `slug`, `status`, or `limit`. |
 | `get_review` | Read `summary.md`, structured timeline events, checklist states, transcript, and artifact list. |
-| `get_review_artifact` | Return `drawing-*.png` as an MCP image block, text/JSON inline, or binary audio as file path metadata. |
+| `get_review_artifact` | Return `drawing-*.png` as an MCP image block, Markdown/text/SVG inline, or JSON and binary audio as file path metadata. |
 | `resolve_review` | Update review status (`open`, `in_progress`, or `resolved`) with an agent note. |
 
 A portable agent skill is included at [`skills/review-studio/SKILL.md`](./skills/review-studio/SKILL.md).
@@ -165,7 +165,7 @@ Verified Control Plane HTTP endpoints:
 
 | Endpoint | Auth | Description |
 | :--- | :--- | :--- |
-| `GET /health` | Host allowlist | Returns `ok`, `version`, `targets`, `default`, and `reviews` count. |
+| `GET /health` | Host allowlist | Returns `ok`, `version`, `targets`, `defaultTarget`, and `reviewCount`. |
 | `GET /__review`, `GET /__review/p/:slug` | Host allowlist | Multi-target Hub and Studio shell UI (embeds session CSRF token). |
 | `GET /__review/api/targets` | Host allowlist | List configured targets (headers redacted). |
 | `POST /__review/api/targets` | API token | Upsert a target dynamically. |
