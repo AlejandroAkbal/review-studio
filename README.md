@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src=".github/art/preview.png" width="800" alt="Review Studio side-by-side browser review showing a baseline and redesigned page at 393px phone width, red freehand annotation circle, recording dock, and generated summary.md agent bundle" />
+  <img src=".github/art/preview.png" width="800" alt="Review Studio side-by-side browser review showing a baseline and redesigned page at 393px phone width, red freehand annotation circle, recording dock, and example summary.md agent bundle" />
 </p>
 
 ## Quick start
@@ -84,7 +84,7 @@ Review Studio mounts any target dynamically over CLI, MCP, or HTTP without resta
 | **Side-by-side live vs. local** | Built in (synced routes) | No | No | No |
 | **Exact CSS selectors + ink drawings** | Yes (`@medv/finder` + `@zumer/snapdom`) | Partial (console/network + video) | Video only | Comments on DOM nodes |
 | **Non-web artifacts (HTML, MD, SVG, PNG)** | Built in (zero extra servers) | Browser tabs only | Screen recording | Deployed web apps only |
-| **Direct AI agent loop (MCP + CLI + SSE)** | Built in (8 MCP tools + image blocks) | MCP via cloud | Transcript export | Webhook / GitHub comments |
+| **Direct AI agent loop (MCP + CLI + SSE)** | Built in (8 MCP tools + image blocks) | MCP via cloud | Transcript export | Vercel MCP tools, webhooks, GitHub comments |
 | **License and pricing** | MIT, free self-hosted | Proprietary, paid tiers | Proprietary, paid tiers | Proprietary, platform-tied |
 
 ## Connect to AI agents
@@ -120,7 +120,7 @@ Add Review Studio to your agent's MCP configuration:
 | `remove_target` | Remove a target by slug. |
 | `list_reviews` | List saved reviews newest-first, filtered by `slug`, `status`, or `limit`. |
 | `get_review` | Read `summary.md`, structured timeline events, checklist states, transcript, and artifact list. |
-| `get_review_artifact` | Return `drawing-*.png` directly as an MCP image content block, or text/JSON files inline. |
+| `get_review_artifact` | Return `drawing-*.png` as an MCP image block, text/JSON inline, or binary audio as file path metadata. |
 | `resolve_review` | Update review status (`open`, `in_progress`, or `resolved`) with an agent note. |
 
 A portable agent skill is included at [`skills/review-studio/SKILL.md`](./skills/review-studio/SKILL.md).
@@ -147,7 +147,9 @@ node ./src/cli.mjs serve --data-dir ./.review-studio \
   --transcribe-cmd 'whisper-cli -m ggml-base.en.bin -f "$REVIEW_AUDIO_PATH" -nt'
 ```
 
-Environment variables passed to `--on-review` and `--transcribe-cmd` (via process env, never shell-interpolated): `REVIEW_ID`, `REVIEW_DIR_NAME`, `REVIEW_SLUG`, `REVIEW_DIR`, `REVIEW_SUMMARY_PATH`, `REVIEW_AUDIO_PATH`, `REVIEW_EVENT_COUNT`, `REVIEW_DRAWING_COUNT`.
+Environment variables passed via process env (never shell-interpolated):
+- `--on-review` receives `REVIEW_ID`, `REVIEW_DIR_NAME`, `REVIEW_SLUG`, `REVIEW_DIR`, `REVIEW_SUMMARY_PATH`, `REVIEW_AUDIO_PATH`, `REVIEW_EVENT_COUNT`, and `REVIEW_DRAWING_COUNT`.
+- `--transcribe-cmd` receives `REVIEW_ID`, `REVIEW_SLUG`, `REVIEW_DIR`, and `REVIEW_AUDIO_PATH`.
 
 Load ESM plugins via `--plugin ./my-plugin.mjs` or save `<data-dir>/review-studio.config.mjs` to hook `onBeforeProxyResponse`, `transcribeAudio`, and `onReviewSaved` (see [`plugins/example-plugin.mjs`](./plugins/example-plugin.mjs)).
 
@@ -163,15 +165,17 @@ Verified Control Plane HTTP endpoints:
 
 | Endpoint | Auth | Description |
 | :--- | :--- | :--- |
-| `GET /health` | Host allowlist | Server health and port/version metadata. |
-| `GET /__review`, `GET /__review/p/:slug` | Host allowlist | Multi-target Hub and Studio shell UI. |
-| `GET / POST /__review/api/targets` | API token | List or upsert targets dynamically. |
+| `GET /health` | Host allowlist | Returns `ok`, `version`, `targets`, `default`, and `reviews` count. |
+| `GET /__review`, `GET /__review/p/:slug` | Host allowlist | Multi-target Hub and Studio shell UI (embeds session CSRF token). |
+| `GET /__review/api/targets` | Host allowlist | List configured targets (headers redacted). |
+| `POST /__review/api/targets` | API token | Upsert a target dynamically. |
 | `DELETE /__review/api/targets/:slug` | API token | Remove a target by slug. |
 | `POST /__review/api/targets/:slug/default` | API token | Set the default root redirect target. |
-| `GET /__review/api/reviews`, `GET / PATCH /__review/api/reviews/:id` | API token (CSRF on `PATCH`) | List, inspect, or update review status. |
-| `GET /__review/api/reviews/:id/files/:name` | API token or CSRF | Download audio, drawings, or markdown artifacts (supports byte ranges). |
+| `GET /__review/api/reviews`, `GET /__review/api/reviews/:id` | Host allowlist | List saved reviews or fetch one review bundle. |
+| `PATCH /__review/api/reviews/:id` | CSRF or API token | Update review status (`open`, `in_progress`, `resolved`) and note. |
+| `GET /__review/api/reviews/:id/files/:name` | Host allowlist | Download audio, drawings, or markdown artifacts (supports byte ranges). |
 | `POST /__review/api/reviews` | CSRF or API token | Submit a completed review bundle from the Studio UI. |
-| `GET /__review/api/events` | API token | Live Server-Sent Events stream for `review.created` and `review.updated`. |
+| `GET /__review/api/events` | Host allowlist | Live Server-Sent Events stream (`connected`, `review_saved`, `review_status`, `target_updated`). |
 
 ## Review bundle output
 
@@ -206,7 +210,7 @@ Every flag and default below matches [`src/cli.mjs`](./src/cli.mjs), [`src/serve
 | `--plugin <path>` | | | Load an ESM plugin file (repeatable). |
 | `--webhook-url <url>` | `REVIEW_WEBHOOK_URL` | | Webhook endpoint called asynchronously after review save. |
 | `--webhook-secret-file <p>` | `REVIEW_WEBHOOK_SECRET_FILE` | | File path holding the HMAC-SHA256 webhook secret (`REVIEW_WEBHOOK_SECRET` also supported). |
-| `--webhook-format <fmt>` | `REVIEW_WEBHOOK_FORMAT` | `generic` | Payload and signature format (`generic` or `openbot`). |
+| `--webhook-format <fmt>` | | `generic` | Payload and signature format (`generic` or `openbot`; `REVIEW_WEBHOOK_FORMAT` applies to programmatic `HookRunner`). |
 | `--on-review <cmd>` | `REVIEW_ON_REVIEW_CMD` | | Shell command executed on review submit. |
 | `--transcribe-cmd <cmd>` | `REVIEW_TRANSCRIBE_CMD` | | Local transcription command (stdout parsed as JSON or plain text, 60s timeout). |
 | `--no-remote` | | `false` | Restrict reverse-proxying to `localhost` / `127.0.0.1` targets only. |
@@ -214,15 +218,15 @@ Every flag and default below matches [`src/cli.mjs`](./src/cli.mjs), [`src/serve
 ## Security model
 
 - **3-origin preview isolation:** Control Plane (`:19433`), Primary Preview (`:19434`), and Compare Preview (`:19436`) run on separate origins so scripts inside a reviewed site cannot read or mutate Studio API endpoints or tokens.
-- **Host allowlist and CSRF/token boundaries:** Every request checks the `Host` header against local/tailnet defaults and `--allowed-hosts`. Management routes require `X-Review-Studio-Token` or `Authorization: Bearer`; browser submissions require an HMAC-derived `X-Review-Studio-Csrf` header.
+- **Host allowlist and CSRF/token boundaries:** Every request checks the `Host` header against local/tailnet defaults and `--allowed-hosts`. Read endpoints (`GET` targets, reviews, files, and SSE events) and the Studio UI are open to any client allowed to reach the port, and `/__review` embeds the HMAC-derived `X-Review-Studio-Csrf` token used for `POST /__review/api/reviews` and `PATCH /__review/api/reviews/:id`. Target mutations (`POST`/`DELETE` on `/__review/api/targets*`) require `X-Review-Studio-Token` or `Authorization: Bearer`. Keep the control plane private to `localhost` or a trusted private tailnet.
 - **SSRF and path-traversal guards:** Upstream proxy URLs reject cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`, `metadata.goog`, `100.100.100.200`, `fd00:ec2::254`, IPv4-mapped IPv6 forms, and trailing dots) and `//host` protocol-relative bypasses. Static directory serving blocks dotfiles and lexical or symlink traversal outside the mounted root.
 - **CLI-only privileged hooks:** `--on-review`, `--transcribe-cmd`, and webhook secrets can only be set via CLI flags, environment variables, or local config files, never via the HTTP API.
 
 ## Keyboard shortcuts
 
-- `Space`: Pause or resume recording
-- `D`: Toggle Draw mode (`Ctrl+Z` / `Cmd+Z` undoes last stroke)
-- `N`: Add a timestamped text note
+- `Space`: Pause or resume recording (active session)
+- `D`: Toggle Draw mode (`Ctrl+Z` / `Cmd+Z` undoes last stroke; active session)
+- `N`: Add a timestamped text note (active session)
 - `S`: Toggle Side-by-side comparison
 - `1`-`8`: Switch viewport presets
 - `Esc`: Close active tool popover
@@ -239,6 +243,7 @@ npm test
 ## Known limits
 
 - **Not yet published on npm:** Use `npx github:AlejandroAkbal/review-studio ...` or a local clone until a registry release is cut.
+- **Side-by-side requires a wider screen:** Side-by-side mode is hidden at `740px` viewport width and below (`shell.css`); phone reviewers switch between variants via the top tabs.
 - **Microphone capture requires HTTPS remotely:** Plain HTTP works on `127.0.0.1` / `localhost`, while phone or remote desktop microphone access requires TLS (for example Tailscale Serve or a reverse proxy). Silent mode works over plain HTTP anywhere.
 - **No built-in speech-to-text model:** Audio files are saved directly (`audio.ogg` / `audio.m4a` / `audio.webm` / `audio.wav`) for multimodal agents; attach `--transcribe-cmd` (such as `whisper-cli`) or a `transcribeAudio` plugin if your agent requires text transcripts.
 

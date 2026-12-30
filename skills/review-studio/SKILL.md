@@ -1,6 +1,6 @@
 ---
 name: review-studio
-description: "Mount any web app, static build, HTML mockup, email, image, SVG, or Markdown doc in Review Studio so a human can review it with voice, clicks, drawings, notes, and side-by-side comparison — then read the structured review bundle and apply changes."
+description: "Mount any web app, static build, HTML mockup, email, image, SVG, or Markdown doc in Review Studio so a human can review it with voice, clicks, drawings, notes, and side-by-side comparison, then read the structured review bundle and apply changes."
 ---
 
 # Review Studio Agent Skill
