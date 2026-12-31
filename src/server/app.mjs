@@ -442,7 +442,7 @@ export function createReviewStudioServer(options = {}) {
     return c.json({ ok: false, error: 'Unauthorized: missing studio CSRF or API token' }, 401);
   }
 
-  function attachVendorRoutes(targetApp) {
+  function attachVendorRoutes(targetApp, { corsPublic = false } = {}) {
     targetApp.get('/__review/vendor/:file', (c) => {
       const name = c.req.param('file');
       const filePath = VENDOR_FILES[name];
@@ -450,6 +450,12 @@ export function createReviewStudioServer(options = {}) {
       return c.body(fs.readFileSync(filePath, 'utf8'), 200, {
         'Content-Type': 'application/javascript; charset=utf-8',
         'Cache-Control': 'public, max-age=3600',
+        ...(corsPublic
+          ? {
+              'Access-Control-Allow-Origin': '*',
+              'Cross-Origin-Resource-Policy': 'cross-origin',
+            }
+          : {}),
       });
     });
   }
@@ -464,13 +470,15 @@ export function createReviewStudioServer(options = {}) {
       }
       return next();
     });
-    attachVendorRoutes(pApp);
+    attachVendorRoutes(pApp, { corsPublic: true });
 
     pApp.get('/__review/iframe-bridge.js', (c) => {
       const body = fs.readFileSync(path.join(CLIENT_DIR, 'iframe-bridge.js'), 'utf8');
       return c.body(body, 200, {
         'Content-Type': 'application/javascript; charset=utf-8',
         'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
       });
     });
 
@@ -502,8 +510,8 @@ export function createReviewStudioServer(options = {}) {
       return { ok: true, tampered: false, slug: verified.slug, variantId: verified.variantId };
     }
 
-    function isAuthorizedTarget(c, slug, variantId) {
-      const qSig = new URL(c.req.url).searchParams.get('__rev_sig') || '';
+    function isAuthorizedTarget(c, slug, variantId, pathSig = '') {
+      const qSig = pathSig || new URL(c.req.url).searchParams.get('__rev_sig') || '';
       if (qSig && constantTimeEq(qSig, signPreviewTarget(slot, slug, variantId))) {
         return { authorized: true, viaSig: true };
       }
@@ -516,10 +524,10 @@ export function createReviewStudioServer(options = {}) {
 
     const DIRECT_RENDER_KINDS = new Set(['file', 'html', 'markdown']);
 
-    const handleDirectRender = async (c, subPath = '') => {
+    const handleDirectRender = async (c, subPath = '', pathSig = '') => {
       const slug = c.req.param('slug');
       const variantId = c.req.param('variantId');
-      const auth = isAuthorizedTarget(c, slug, variantId);
+      const auth = isAuthorizedTarget(c, slug, variantId, pathSig);
       if (!auth.authorized) {
         return c.text('Forbidden: preview target authorization required', 403);
       }
@@ -527,12 +535,13 @@ export function createReviewStudioServer(options = {}) {
       if (!resolved || !DIRECT_RENDER_KINDS.has(resolved.variant.kind)) {
         return c.text('Preview variant not found', 404);
       }
+      // Sandboxed direct-render documents run in an opaque null origin and never need preview cookies
       return renderVariantResponse({
         c,
         resolved,
         slot,
         shellOrigin: deriveShellOriginForPreview(c),
-        setCookie: !subPath && auth.viaSig ? makePreviewCookie(c, resolved) : null,
+        setCookie: null,
         allowRemote,
         hooks,
         subPath,
@@ -550,21 +559,30 @@ export function createReviewStudioServer(options = {}) {
       const resolved = store.resolveVariantExact(slug, variantId);
       if (resolved && resolved.variant.kind === 'file' && /\.html?$/i.test(resolved.variant.file || '')) {
         const u = new URL(c.req.url);
-        const headers = new Headers({ Location: `${u.pathname}/${u.search}` });
-        if (auth.viaSig) headers.set('Set-Cookie', makePreviewCookie(c, resolved));
-        return new Response(null, { status: 302, headers });
+        return new Response(null, {
+          status: 302,
+          headers: { Location: `${u.pathname}/${u.search}` },
+        });
       }
       return handleDirectRender(c, '');
     });
     pApp.get('/__review/render/:slug/:variantId/', (c) => handleDirectRender(c, ''));
     pApp.get('/__review/render/:slug/:variantId/*', (c) => {
       const segments = new URL(c.req.url).pathname.split('/');
-      const subPath = segments.slice(5).join('/');
-      return handleDirectRender(c, subPath);
+      const rest = segments.slice(5);
+      if (rest.length >= 1 && rest[0].startsWith('~')) {
+        const pathSig = rest[0].slice(1);
+        const subPath = rest.slice(1).join('/');
+        return handleDirectRender(c, subPath, pathSig);
+      }
+      return handleDirectRender(c, rest.join('/'));
     });
     pApp.get('/__review/static/:slug/:variantId', (c) => handleDirectRender(c, ''));
 
     pApp.all('*', async (c) => {
+      if ((c.req.header('origin') || '').toLowerCase() === 'null') {
+        return c.text('Forbidden: opaque origin rejected', 403);
+      }
       const reqUrl = new URL(c.req.url);
       const qTarget = reqUrl.searchParams.get('__rev_target');
 
@@ -601,7 +619,8 @@ export function createReviewStudioServer(options = {}) {
       const resolved = store.resolveVariantExact(slug, variantId);
       if (!resolved) return c.text('Preview target not found', 404);
 
-      const setCookie = viaSig ? makePreviewCookie(c, resolved) : null;
+      // Only proxy/dir variants use the preview cookie; sandboxed html/markdown/file variants run in opaque null origins
+      const setCookie = viaSig && !DIRECT_RENDER_KINDS.has(resolved.variant.kind) ? makePreviewCookie(c, resolved) : null;
 
       return renderVariantResponse({
         c,
@@ -630,6 +649,11 @@ export function createReviewStudioServer(options = {}) {
     const ct = (c.res.headers.get('content-type') || '').toLowerCase();
     if (ct.includes('text/html')) {
       c.res.headers.set('X-Frame-Options', 'DENY');
+      const parsedHost = parseValidHostHeader(c.req.header('host') || '');
+      const bare = parsedHost ? parsedHost.bareHostname : '';
+      if (isForwardedHttps(c) || bare === 'localhost' || bare === '127.0.0.1' || bare === '::1') {
+        c.res.headers.set('Cross-Origin-Opener-Policy', 'same-origin');
+      }
       if (!c.res.headers.has('Content-Security-Policy')) {
         c.res.headers.set('Content-Security-Policy', "frame-ancestors 'none'");
       }

@@ -349,13 +349,18 @@ export async function renderVariantResponse({
     injectJs: [target.injectJs, variant.injectJs].filter(Boolean).join('\n'),
   };
 
-  const baseHeaders = (contentType) => {
+  const baseHeaders = (contentType, extra = {}) => {
     const h = new Headers({
       'Content-Type': contentType,
       'Cache-Control': 'no-store',
+      ...extra,
     });
     if (setCookie) h.append('Set-Cookie', setCookie);
     return h;
+  };
+  const SANDBOX_DOC_HEADERS = {
+    'Content-Security-Policy': 'sandbox allow-scripts allow-forms',
+    'Cross-Origin-Resource-Policy': 'same-origin',
   };
 
   async function finalizeHtml(rawHtml, urlForHook) {
@@ -373,17 +378,17 @@ export async function renderVariantResponse({
     return injectBridge(html, injectOpts);
   }
 
-  // 1. Inline HTML
+  // 1. Inline HTML (isolated in opaque sandbox origin so untrusted HTML cannot access preview origin cookies)
   if (variant.kind === 'html') {
     const html = await finalizeHtml(variant.html, `inline://${slug}/${variant.id}`);
-    return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8') });
+    return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8', SANDBOX_DOC_HEADERS) });
   }
 
-  // 2. Inline Markdown
+  // 2. Inline Markdown (isolated in opaque sandbox origin)
   if (variant.kind === 'markdown') {
     const doc = wrapMarkdownDocument(variant.markdown, `${target.title} — ${variant.label}`);
     const html = await finalizeHtml(doc, `markdown://${slug}/${variant.id}`);
-    return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8') });
+    return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8', SANDBOX_DOC_HEADERS) });
   }
 
   // 3. Single local file (sibling web assets allowed only for HTML files, never inside dataDir)
@@ -420,11 +425,14 @@ export async function renderVariantResponse({
       if (!fs.existsSync(sibling) || !fs.statSync(sibling).isFile()) {
         return c.text('Asset not found', 404);
       }
-      return new Response(fs.readFileSync(sibling), { status: 200, headers: baseHeaders(mimeForPath(sibling)) });
+      return new Response(fs.readFileSync(sibling), {
+        status: 200,
+        headers: baseHeaders(mimeForPath(sibling), { 'Cross-Origin-Resource-Policy': 'cross-origin' }),
+      });
     }
     const rawHtml = renderLocalFileAsHtml(variant.file, `${target.title} — ${variant.label}`);
     const html = await finalizeHtml(rawHtml, `file://${variant.file}`);
-    return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8') });
+    return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8', SANDBOX_DOC_HEADERS) });
   }
 
   // 4. Local static directory (blocks dotfiles, symlink escapes, and studio dataDir)
@@ -480,11 +488,12 @@ export async function renderVariantResponse({
       return c.text('Forbidden: path inside studio data directory', 403);
     }
     const mime = mimeForPath(targetFile);
+    const dirExtra = { 'Cross-Origin-Resource-Policy': 'same-origin' };
     if (mime.startsWith('text/html')) {
       const html = await finalizeHtml(fs.readFileSync(targetFile, 'utf8'), `dir://${targetFile}`);
-      return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8') });
+      return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8', dirExtra) });
     }
-    return new Response(fs.readFileSync(targetFile), { status: 200, headers: baseHeaders(mime) });
+    return new Response(fs.readFileSync(targetFile), { status: 200, headers: baseHeaders(mime, dirExtra) });
   }
 
   // 5. Live HTTP/HTTPS reverse proxy
@@ -581,8 +590,10 @@ export async function renderVariantResponse({
       }
       respHeaders.set(k, v);
     });
-    // Force no-store on all proxied responses so switching variants never serves stale cached assets
+    // Force no-store and same-origin CORP on all proxied responses so switching variants never serves stale cached assets
+    // and opaque-origin sandboxed documents cannot embed proxied resources
     respHeaders.set('cache-control', 'no-store');
+    respHeaders.set('cross-origin-resource-policy', 'same-origin');
     if (setCookie) respHeaders.append('set-cookie', setCookie);
 
     const noBody =

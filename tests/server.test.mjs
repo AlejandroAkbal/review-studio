@@ -323,16 +323,17 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
       });
       const sibUnauth = await fetch(`${previewUrl}/__review/render/file%2Ev1/v1%2E0/app.css`);
       assert.equal(sibUnauth.status, 403);
-      const pageRes = await fetch(
-        `${previewUrl}/__review/render/file%2Ev1/v1%2E0/?__rev_sig=${sig('primary', 'file.v1', 'v1.0')}`,
-      );
+      const fileSig = sig('primary', 'file.v1', 'v1.0');
+      const pageRes = await fetch(`${previewUrl}/__review/render/file%2Ev1/v1%2E0/~${fileSig}/`);
       assert.equal(pageRes.status, 200);
-      const fileCookie = (pageRes.headers.get('set-cookie') || '').split(';')[0];
-      const sibRes = await fetch(`${previewUrl}/__review/render/file%2Ev1/v1%2E0/app.css`, {
-        headers: { Cookie: fileCookie },
-      });
+      assert.equal(pageRes.headers.get('content-security-policy'), 'sandbox allow-scripts allow-forms');
+      assert.equal(pageRes.headers.get('set-cookie'), null);
+      const sibRes = await fetch(`${previewUrl}/__review/render/file%2Ev1/v1%2E0/~${fileSig}/app.css`);
       assert.equal(sibRes.status, 200);
+      assert.equal(sibRes.headers.get('cross-origin-resource-policy'), 'cross-origin');
       assert.ok((await sibRes.text()).includes('color: green'));
+      const sibQueryRes = await fetch(`${previewUrl}/__review/render/file%2Ev1/v1%2E0/app.css?__rev_sig=${fileSig}`);
+      assert.equal(sibQueryRes.status, 200);
     } finally {
       fs.rmSync(htmlDir, { recursive: true, force: true });
     }
@@ -360,13 +361,13 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
     assert.equal(cmpRes.status, 200);
     assert.ok((await cmpRes.text()).includes('"slot":"compare"'));
 
-    // Markdown variant renders on preview origin and binds its own preview cookie; unknown variant returns 404
+    // Markdown variant renders in an opaque CSP sandbox without setting a preview cookie
     const mdRes = await fetch(
       `${previewUrl}/__review/render/demo-app/doc?__rev_sig=${sig('primary', 'demo-app', 'doc')}`,
     );
     assert.equal(mdRes.status, 200);
-    assert.ok((mdRes.headers.get('set-cookie') || '').includes('rs_rev_primary=demo-app%3Adoc'));
-    assert.ok((mdRes.headers.get('set-cookie') || '').includes('HttpOnly'));
+    assert.equal(mdRes.headers.get('content-security-policy'), 'sandbox allow-scripts allow-forms');
+    assert.equal(mdRes.headers.get('set-cookie'), null);
     assert.ok((await mdRes.text()).includes('<h1>Hello</h1>'));
     const missingVarUnauth = await fetch(`${previewUrl}/__review/render/demo-app/does-not-exist`);
     assert.equal(missingVarUnauth.status, 403);
@@ -379,7 +380,7 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
     const unboundRes = await fetch(`${previewUrl}/secret`);
     assert.equal(unboundRes.status, 404);
 
-    // Direct-rendered HTML file binds cookie and blocks switching to sibling/default variants via ?__rev_target=
+    // Sandboxed HTML file variants run in an opaque origin (no cookie set) and cannot reuse a sibling proxy's signed cookie
     const leakDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-direct-iso-'));
     try {
       const invoicePath = path.join(leakDir, 'invoice.html');
@@ -399,26 +400,35 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
         }),
       });
       const emailSig = sig('primary', 'untrusted-html', 'email');
+      const baselineSig = sig('primary', 'untrusted-html', 'baseline');
       const redirHtml = await fetch(`${previewUrl}/__review/render/untrusted-html/email?__rev_sig=${emailSig}`, { redirect: 'manual' });
       assert.equal(redirHtml.status, 302);
-      assert.ok((redirHtml.headers.get('set-cookie') || '').includes('rs_rev_primary=untrusted-html%3Aemail'));
+      assert.equal(redirHtml.headers.get('set-cookie'), null);
 
       const directHtml = await fetch(
-        `${previewUrl}/__review/render/untrusted-html/email/?slot=primary&__rev_target=untrusted-html:email&__rev_sig=${emailSig}`,
+        `${previewUrl}/__review/render/untrusted-html/email/~${emailSig}/?slot=primary`,
       );
       assert.equal(directHtml.status, 200);
-      const boundCookie = (directHtml.headers.get('set-cookie') || '').split(';')[0];
-      assert.ok(boundCookie.startsWith('rs_rev_primary=untrusted-html%3Aemail%3A'));
+      assert.equal(directHtml.headers.get('content-security-policy'), 'sandbox allow-scripts allow-forms');
+      assert.equal(directHtml.headers.get('set-cookie'), null);
 
-      const followUp = await fetch(`${previewUrl}/secret`, { headers: { Cookie: boundCookie } });
-      assert.equal(followUp.status, 200);
-      const followUpText = await followUp.text();
-      assert.ok(followUpText.includes('Invoice'));
-      assert.ok(!followUpText.includes('Upstream /secret'));
+      // Even if a legitimate tab loads the sibling proxy variant and obtains its signed cookie:
+      const legitBaseline = await fetch(`${previewUrl}/?__rev_target=untrusted-html:baseline&__rev_sig=${baselineSig}`);
+      assert.equal(legitBaseline.status, 200);
+      assert.equal(legitBaseline.headers.get('cross-origin-resource-policy'), 'same-origin');
+      assert.equal(legitBaseline.headers.get('access-control-allow-origin'), null);
+      const baselineCookie = (legitBaseline.headers.get('set-cookie') || '').split(';')[0];
+      assert.ok(baselineCookie.startsWith('rs_rev_primary=untrusted-html%3Abaseline%3A'));
 
-      // Cookie-toss (duplicate Domain cookie or tampered/unsigned cookie) must be rejected (403) and never hit sibling upstream
+      // Any request from an opaque sandbox origin (Origin: null) is rejected (403) even with a valid signed baseline cookie
+      const opaqueReq = await fetch(`${previewUrl}/secret`, {
+        headers: { Origin: 'null', Cookie: baselineCookie },
+      });
+      assert.equal(opaqueReq.status, 403);
+
+      // Cookie-toss (duplicate Domain cookie or tampered/unsigned cookie) must be rejected (403)
       const tossedDup = await fetch(`${previewUrl}/secret`, {
-        headers: { Cookie: `${boundCookie}; rs_rev_primary=untrusted-html:baseline` },
+        headers: { Cookie: `${baselineCookie}; rs_rev_primary=demo-app:local` },
       });
       assert.equal(tossedDup.status, 403);
       assert.ok(!(await tossedDup.text()).includes('Upstream /secret'));
@@ -430,20 +440,19 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
 
       // Replaying query __rev_sig as the cookie signature must also fail (separate HMAC domain)
       const replayedQuerySigCookie = await fetch(`${previewUrl}/secret`, {
-        headers: { Cookie: `rs_rev_primary=${encodeURIComponent(`untrusted-html:email:${studio.signPreviewTarget('primary', 'untrusted-html', 'email')}`)}` },
+        headers: { Cookie: `rs_rev_primary=${encodeURIComponent(`untrusted-html:baseline:${studio.signPreviewTarget('primary', 'untrusted-html', 'baseline')}`)}` },
       });
       assert.equal(replayedQuerySigCookie.status, 403);
 
       // Attempting to switch to sibling baseline via ?__rev_target= (with cookie, without cookie, or with email's sig) is blocked (403)
-      const switchWithCookie = await fetch(`${previewUrl}/secret?__rev_target=untrusted-html:baseline`, {
-        headers: { Cookie: boundCookie },
+      const switchWithCookie = await fetch(`${previewUrl}/secret?__rev_target=demo-app:local`, {
+        headers: { Cookie: baselineCookie },
       });
       assert.equal(switchWithCookie.status, 403);
       assert.equal(switchWithCookie.headers.get('set-cookie'), null);
 
       const switchReplaySig = await fetch(
         `${previewUrl}/secret?__rev_target=untrusted-html:baseline&__rev_sig=${emailSig}`,
-        { headers: { Cookie: boundCookie } },
       );
       assert.equal(switchReplaySig.status, 403);
       assert.equal(switchReplaySig.headers.get('set-cookie'), null);
@@ -624,9 +633,11 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
     assert.equal(new URL(safeUrl2).pathname, '/');
 
     const directUrl = new URL(buildFrameUrl({ id: 'email', kind: 'file', primarySig: 'sig-123' }, 'primary', '/'));
-    assert.equal(directUrl.pathname, '/__review/render/demo-app/email/');
+    assert.equal(directUrl.pathname, '/__review/render/demo-app/email/~sig-123/');
     assert.equal(directUrl.searchParams.get('__rev_target'), 'demo-app:email');
-    assert.equal(directUrl.searchParams.get('__rev_sig'), 'sig-123');
+    const htmlUrl = new URL(buildFrameUrl({ id: 'draft', kind: 'html', primarySig: 'sig-456' }, 'primary', '/'));
+    assert.equal(htmlUrl.pathname, '/__review/render/demo-app/draft');
+    assert.equal(htmlUrl.searchParams.get('__rev_sig'), 'sig-456');
 
     // Non-PNG data URLs and http URLs must never instantiate/load an Image in drawSnapToCanvas
     imageLoaded = false;

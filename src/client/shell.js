@@ -188,6 +188,15 @@ function slotOrigin(slot) {
   return BOOT.previewOrigin || window.location.origin;
 }
 
+function isSandboxedVariant(v) {
+  return Boolean(v && (v.kind === 'file' || v.kind === 'html' || v.kind === 'markdown'));
+}
+
+function framePostOrigin(slot) {
+  const v = getVariant(slot === 'compare' ? compareVariantId : activeVariantId);
+  return isSandboxedVariant(v) ? '*' : slotOrigin(slot);
+}
+
 function sanitizeRoutePath(rawPath) {
   const raw = typeof rawPath === 'string' ? rawPath.trim() : '';
   if (!raw || !raw.startsWith('/') || raw.startsWith('//') || /^\/\\/.test(raw)) {
@@ -210,11 +219,11 @@ function buildFrameUrl(variant, slot, routePath = '/') {
   const baseOrigin = slotOrigin(slot);
   const sig = slot === 'compare' ? variant.compareSig : variant.primarySig;
   if (variant.kind === 'file' || variant.kind === 'html' || variant.kind === 'markdown') {
-    const suffix = variant.kind === 'file' ? '/' : '';
-    const u = new URL(`/__review/render/${encodeURIComponent(BOOT.slug)}/${encodeURIComponent(variant.id)}${suffix}`, baseOrigin);
+    const sigSeg = variant.kind === 'file' && sig ? `/~${encodeURIComponent(sig)}/` : variant.kind === 'file' ? '/' : '';
+    const u = new URL(`/__review/render/${encodeURIComponent(BOOT.slug)}/${encodeURIComponent(variant.id)}${sigSeg}`, baseOrigin);
     u.searchParams.set('slot', slot);
     u.searchParams.set('__rev_target', `${BOOT.slug}:${variant.id}`);
-    if (sig) u.searchParams.set('__rev_sig', sig);
+    if (sig && !(variant.kind === 'file')) u.searchParams.set('__rev_sig', sig);
     return u.toString();
   }
   const expectedOrigin = new URL(baseOrigin).origin;
@@ -274,10 +283,10 @@ function loadFrame(slot, variantId, routePath = '/', { replace = false } = {}) {
   labelEl.textContent = v.label;
   loader.classList.add('loading');
   const nextUrl = buildFrameUrl(v, slot, routePath);
-  if (replace && frameReady[slot] && iframe.contentWindow) {
+  if (replace && frameReady[slot] && iframe.contentWindow && !isSandboxedVariant(v)) {
     expectedReplace[slot] = routePath;
     try {
-      iframe.contentWindow.postMessage({ type: 'ob-review-nav-replace', url: nextUrl }, slotOrigin(slot));
+      iframe.contentWindow.postMessage({ type: 'ob-review-nav-replace', url: nextUrl }, framePostOrigin(slot));
       return;
     } catch (_) {
       expectedReplace[slot] = null;
@@ -291,9 +300,9 @@ function broadcastRecordingState() {
   const activeRec = recording && !paused;
   const activeDraw = drawMode && !paused;
   const msg = { type: 'ob-review-state', recording: activeRec, drawMode: activeDraw };
-  try { framePrimary.contentWindow?.postMessage(msg, slotOrigin('primary')); } catch (_) {}
+  try { framePrimary.contentWindow?.postMessage(msg, framePostOrigin('primary')); } catch (_) {}
   if (compareOn) {
-    try { frameCompare.contentWindow?.postMessage(msg, slotOrigin('compare')); } catch (_) {}
+    try { frameCompare.contentWindow?.postMessage(msg, framePostOrigin('compare')); } catch (_) {}
   }
 }
 
@@ -523,12 +532,12 @@ function initHeader() {
 
   navReloadBtn.addEventListener('click', () => {
     primaryLoader.classList.add('loading');
-    try { framePrimary.contentWindow?.postMessage({ type: 'ob-review-reload' }, slotOrigin('primary')); } catch (_) {
+    try { framePrimary.contentWindow?.postMessage({ type: 'ob-review-reload' }, framePostOrigin('primary')); } catch (_) {
       loadFrame('primary', activeVariantId, currentRoute, { replace: true });
     }
     if (compareOn) {
       compareLoader.classList.add('loading');
-      try { frameCompare.contentWindow?.postMessage({ type: 'ob-review-reload' }, slotOrigin('compare')); } catch (_) {
+      try { frameCompare.contentWindow?.postMessage({ type: 'ob-review-reload' }, framePostOrigin('compare')); } catch (_) {
         loadFrame('compare', compareVariantId, currentRoute, { replace: true });
       }
     }
@@ -561,8 +570,14 @@ frameCompare.addEventListener('load', () => {
 const pendingCaptures = new Map();
 
 window.addEventListener('message', (ev) => {
-  const fromPrimary = ev.source === framePrimary.contentWindow && ev.origin === slotOrigin('primary');
-  const fromCompare = ev.source === frameCompare.contentWindow && ev.origin === slotOrigin('compare');
+  const primarySandboxed = isSandboxedVariant(getVariant(activeVariantId));
+  const compareSandboxed = isSandboxedVariant(getVariant(compareVariantId));
+  const fromPrimary =
+    ev.source === framePrimary.contentWindow &&
+    (ev.origin === slotOrigin('primary') || (primarySandboxed && ev.origin === 'null'));
+  const fromCompare =
+    ev.source === frameCompare.contentWindow &&
+    (ev.origin === slotOrigin('compare') || (compareSandboxed && ev.origin === 'null'));
   if (!fromPrimary && !fromCompare) return;
 
   const msg = ev.data;
@@ -780,7 +795,7 @@ async function requestIframeScreenshot(slot = 'primary') {
       resolve(res);
     });
     try {
-      targetFrame.contentWindow?.postMessage({ type: 'ob-review-capture', requestId: reqId }, slotOrigin(slot));
+      targetFrame.contentWindow?.postMessage({ type: 'ob-review-capture', requestId: reqId }, framePostOrigin(slot));
     } catch (_) {
       clearTimeout(timer);
       pendingCaptures.delete(reqId);
