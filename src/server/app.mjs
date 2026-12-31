@@ -290,6 +290,12 @@ export function createReviewStudioServer(options = {}) {
   const comparePort = Number(options.comparePort ?? process.env.REVIEW_COMPARE_PORT ?? 19436);
   const previewHttpsPort = Number(options.previewHttpsPort ?? process.env.REVIEW_PREVIEW_HTTPS_PORT ?? 8443);
   const compareHttpsPort = Number(options.compareHttpsPort ?? process.env.REVIEW_COMPARE_HTTPS_PORT ?? 8444);
+  const rawHttpsPort = options.httpsPort ?? process.env.REVIEW_HTTPS_PORT ?? '';
+  const explicitHttpsPort =
+    rawHttpsPort !== '' && Number.isInteger(Number(rawHttpsPort)) && Number(rawHttpsPort) >= 1 && Number(rawHttpsPort) <= 65535
+      ? String(Number(rawHttpsPort))
+      : '';
+  const observedHttpsPortByHost = new Map();
   const allowRemote = options.allowRemote ?? true;
   const maxBodyBytes = Number(options.maxBodyBytes ?? MAX_BODY_BYTES);
   const explicitShellOrigin = options.shellOrigin || process.env.REVIEW_SHELL_ORIGIN || '';
@@ -376,9 +382,13 @@ export function createReviewStudioServer(options = {}) {
     const isHttps = isForwardedHttps(c);
     const parsedHost = parseValidHostHeader(c.req.header('host') || '');
     const hostname = parsedHost ? parsedHost.hostname : host;
-    return isHttps
-      ? normalizeOrigin(`https://${hostname}`)
-      : normalizeOrigin(`http://${formatHostWithPort(hostname, port)}`);
+    if (isHttps) {
+      const bare = parsedHost ? parsedHost.bareHostname : host.toLowerCase().replace(/^\[|\]$/g, '');
+      const shellHttpsPort = explicitHttpsPort || observedHttpsPortByHost.get(bare) || '';
+      const httpsHost = shellHttpsPort ? formatHostWithPort(hostname, shellHttpsPort) : hostname;
+      return normalizeOrigin(`https://${httpsHost}`);
+    }
+    return normalizeOrigin(`http://${formatHostWithPort(hostname, port)}`);
   }
 
   function hasValidApiToken(c) {
@@ -449,6 +459,11 @@ export function createReviewStudioServer(options = {}) {
       });
     });
 
+    function makePreviewCookie(c, resolved) {
+      const secureAttr = isForwardedHttps(c) ? '; Secure' : '';
+      return `${cookieName}=${encodeURIComponent(`${resolved.slug}:${resolved.variant.id}`)}; Path=/; HttpOnly; SameSite=Lax${secureAttr}`;
+    }
+
     const handleDirectRender = async (c, subPath = '') => {
       const resolved = store.resolveVariantExact(c.req.param('slug'), c.req.param('variantId'));
       if (!resolved) return c.text('Preview variant not found', 404);
@@ -458,6 +473,7 @@ export function createReviewStudioServer(options = {}) {
         resolved,
         slot: effSlot,
         shellOrigin: deriveShellOriginForPreview(c),
+        setCookie: subPath ? null : makePreviewCookie(c, resolved),
         allowRemote,
         hooks,
         subPath,
@@ -469,7 +485,13 @@ export function createReviewStudioServer(options = {}) {
       const resolved = store.resolveVariantExact(c.req.param('slug'), c.req.param('variantId'));
       if (resolved?.variant?.kind === 'file' && /\.html?$/i.test(resolved.variant.file || '')) {
         const u = new URL(c.req.url);
-        return c.redirect(`${u.pathname}/${u.search}`, 302);
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: `${u.pathname}/${u.search}`,
+            'Set-Cookie': makePreviewCookie(c, resolved),
+          },
+        });
       }
       return handleDirectRender(c, '');
     });
@@ -503,13 +525,11 @@ export function createReviewStudioServer(options = {}) {
         }
       }
 
-      const resolved = store.resolveVariant(slug, variantId);
-      if (!resolved) return c.text('No review target configured', 404);
+      if (!slug || !variantId) return c.text('No preview target selected', 404);
+      const resolved = store.resolveVariantExact(slug, variantId);
+      if (!resolved) return c.text('Preview target not found', 404);
 
-      const secureAttr = isForwardedHttps(c) ? '; Secure' : '';
-      const setCookie = hadQueryTarget
-        ? `${cookieName}=${encodeURIComponent(`${resolved.slug}:${resolved.variant.id}`)}; Path=/; HttpOnly; SameSite=Lax${secureAttr}`
-        : null;
+      const setCookie = hadQueryTarget ? makePreviewCookie(c, resolved) : null;
 
       return renderVariantResponse({
         c,
@@ -810,6 +830,16 @@ export function createReviewStudioServer(options = {}) {
     const isHttps = isForwardedHttps(c);
     const parsedHost = parseValidHostHeader(c.req.header('host') || '');
     const hostname = parsedHost ? parsedHost.hostname : host;
+    if (isHttps && parsedHost) {
+      if (parsedHost.port && parsedHost.port !== '443') {
+        if (observedHttpsPortByHost.size >= 64 && !observedHttpsPortByHost.has(parsedHost.bareHostname)) {
+          observedHttpsPortByHost.delete(observedHttpsPortByHost.keys().next().value);
+        }
+        observedHttpsPortByHost.set(parsedHost.bareHostname, parsedHost.port);
+      } else {
+        observedHttpsPortByHost.delete(parsedHost.bareHostname);
+      }
+    }
     const previewOrigin = isHttps
       ? `https://${formatHostWithPort(hostname, previewHttpsPort)}`
       : `http://${formatHostWithPort(hostname, previewPort)}`;

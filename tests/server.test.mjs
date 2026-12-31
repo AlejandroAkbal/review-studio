@@ -327,12 +327,52 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
     assert.equal(cmpRes.status, 200);
     assert.ok((await cmpRes.text()).includes('"slot":"compare"'));
 
-    // Markdown variant renders on preview origin; unknown variant returns 404
+    // Markdown variant renders on preview origin and binds its own preview cookie; unknown variant returns 404
     const mdRes = await fetch(`${previewUrl}/__review/render/demo-app/doc`);
     assert.equal(mdRes.status, 200);
+    assert.ok((mdRes.headers.get('set-cookie') || '').includes('rs_rev_primary=demo-app%3Adoc'));
+    assert.ok((mdRes.headers.get('set-cookie') || '').includes('HttpOnly'));
     assert.ok((await mdRes.text()).includes('<h1>Hello</h1>'));
     const missingVar = await fetch(`${previewUrl}/__review/render/demo-app/does-not-exist`);
     assert.equal(missingVar.status, 404);
+
+    // Cookieless / unbound request on preview origin must return 404 instead of falling back to the default target
+    const unboundRes = await fetch(`${previewUrl}/secret`);
+    assert.equal(unboundRes.status, 404);
+
+    // Direct-rendered HTML file binds cookie so subsequent requests stay on that variant and never leak the default target
+    const leakDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-direct-iso-'));
+    try {
+      const invoicePath = path.join(leakDir, 'invoice.html');
+      fs.writeFileSync(invoicePath, '<!doctype html><html><body><h1>Invoice</h1></body></html>');
+      await fetch(`${primaryUrl}/__review/api/targets`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Review-Studio-Token': studio.apiToken,
+        },
+        body: JSON.stringify({
+          slug: 'untrusted-html',
+          variants: [{ id: 'email', label: 'Email', file: invoicePath }],
+        }),
+      });
+      const redirHtml = await fetch(`${previewUrl}/__review/render/untrusted-html/email`, { redirect: 'manual' });
+      assert.equal(redirHtml.status, 302);
+      assert.ok((redirHtml.headers.get('set-cookie') || '').includes('rs_rev_primary=untrusted-html%3Aemail'));
+
+      const directHtml = await fetch(`${previewUrl}/__review/render/untrusted-html/email/?slot=primary&__rev_target=untrusted-html:email`);
+      assert.equal(directHtml.status, 200);
+      const boundCookie = (directHtml.headers.get('set-cookie') || '').split(';')[0];
+      assert.equal(boundCookie, 'rs_rev_primary=untrusted-html%3Aemail');
+
+      const followUp = await fetch(`${previewUrl}/secret`, { headers: { Cookie: boundCookie } });
+      assert.equal(followUp.status, 200);
+      const followUpText = await followUp.text();
+      assert.ok(followUpText.includes('Invoice'));
+      assert.ok(!followUpText.includes('Upstream /secret'));
+    } finally {
+      fs.rmSync(leakDir, { recursive: true, force: true });
+    }
 
     // Static dir serves index.html and blocks .env
     const dirOk = await fetch(`${previewUrl}/?__rev_target=demo-app:dirv`);
@@ -500,6 +540,10 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
     assert.equal(new URL(safeUrl2).origin, 'http://127.0.0.1:19434');
     assert.equal(new URL(safeUrl2).pathname, '/');
 
+    const directUrl = new URL(buildFrameUrl({ id: 'email', kind: 'file' }, 'primary', '/'));
+    assert.equal(directUrl.pathname, '/__review/render/demo-app/email/');
+    assert.equal(directUrl.searchParams.get('__rev_target'), 'demo-app:email');
+
     // Non-PNG data URLs and http URLs must never instantiate/load an Image in drawSnapToCanvas
     imageLoaded = false;
     await drawSnapToCanvas({ drawImage() {} }, { pngDataUrl: 'http://127.0.0.1:19433/__review/api/targets' }, 0, 0, 100, 100);
@@ -521,6 +565,56 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
     } finally {
       if (prev === undefined) delete process.env.REVIEW_WEBHOOK_FORMAT;
       else process.env.REVIEW_WEBHOOK_FORMAT = prev;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves non-default HTTPS control-plane port in iframe bridge shellOrigin', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-https-port-'));
+    try {
+      const s = createReviewStudioServer({
+        dataDir: dir,
+        initialTargets: {
+          default: 't',
+          targets: { t: { title: 'T', variants: [{ id: 'v', label: 'V', html: '<p>hi</p>' }] } },
+        },
+      });
+
+      // Control plane accessed behind TLS proxy on custom port 9443
+      const shellRes = await s.app.request('http://127.0.0.1:19433/__review/p/t', {
+        headers: { Host: 'localhost:9443', 'X-Forwarded-Proto': 'https' },
+      });
+      assert.equal(shellRes.status, 200);
+
+      const previewRes = await s.previewApp.request('http://127.0.0.1:19434/__review/render/t/v', {
+        headers: { Host: 'localhost:8443', 'X-Forwarded-Proto': 'https' },
+      });
+      assert.equal(previewRes.status, 200);
+      assert.ok((await previewRes.text()).includes('"shellOrigin":"https://localhost:9443"'));
+
+      // Switching back to default HTTPS port 443 resets shellOrigin to https://localhost
+      await s.app.request('http://127.0.0.1:19433/__review/p/t', {
+        headers: { Host: 'localhost:443', 'X-Forwarded-Proto': 'https' },
+      });
+      const defaultRes = await s.previewApp.request('http://127.0.0.1:19434/__review/render/t/v', {
+        headers: { Host: 'localhost:8443', 'X-Forwarded-Proto': 'https' },
+      });
+      assert.ok((await defaultRes.text()).includes('"shellOrigin":"https://localhost"'));
+
+      // Explicit httpsPort option works even before any shell request
+      const explicit = createReviewStudioServer({
+        dataDir: dir,
+        httpsPort: 9443,
+        initialTargets: {
+          default: 't',
+          targets: { t: { title: 'T', variants: [{ id: 'v', label: 'V', html: '<p>hi</p>' }] } },
+        },
+      });
+      const expRes = await explicit.previewApp.request('http://127.0.0.1:19434/__review/render/t/v', {
+        headers: { Host: 'localhost:8443', 'X-Forwarded-Proto': 'https' },
+      });
+      assert.ok((await expRes.text()).includes('"shellOrigin":"https://localhost:9443"'));
+    } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

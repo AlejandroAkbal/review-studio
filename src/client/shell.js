@@ -212,6 +212,7 @@ function buildFrameUrl(variant, slot, routePath = '/') {
     const suffix = variant.kind === 'file' ? '/' : '';
     const u = new URL(`/__review/render/${encodeURIComponent(BOOT.slug)}/${encodeURIComponent(variant.id)}${suffix}`, baseOrigin);
     u.searchParams.set('slot', slot);
+    u.searchParams.set('__rev_target', `${BOOT.slug}:${variant.id}`);
     return u.toString();
   }
   const expectedOrigin = new URL(baseOrigin).origin;
