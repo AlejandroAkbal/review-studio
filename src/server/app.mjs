@@ -50,23 +50,22 @@ const MAX_BODY_BYTES = 50 * 1024 * 1024;
 const STATIC_ASSET_EXTS = new Set(['.js', '.mjs', '.css']);
 const TAILSCALE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.ts\.net$/;
 
-function parseCookies(cookieHeader) {
-  const out = {};
-  if (!cookieHeader) return out;
+function parseCookieValues(cookieHeader, targetName) {
+  const values = [];
+  if (!cookieHeader) return values;
   for (const part of cookieHeader.split(';')) {
     const idx = part.indexOf('=');
     if (idx === -1) continue;
     const k = part.slice(0, idx).trim();
+    if (k !== targetName) continue;
     const v = part.slice(idx + 1).trim();
-    if (k) {
-      try {
-        out[k] = decodeURIComponent(v);
-      } catch {
-        out[k] = v;
-      }
+    try {
+      values.push(decodeURIComponent(v));
+    } catch {
+      values.push(v);
     }
   }
-  return out;
+  return values;
 }
 
 function parseValidHostHeader(hostHeader) {
@@ -312,6 +311,14 @@ export function createReviewStudioServer(options = {}) {
       .slice(0, 32);
   }
 
+  function signPreviewCookie(slotName, slug, variantId) {
+    return crypto
+      .createHmac('sha256', apiToken)
+      .update(`review-studio-cookie-v1:${slotName}:${slug}:${variantId}`)
+      .digest('hex')
+      .slice(0, 32);
+  }
+
   const extraAllowedHosts = new Set(
     [
       ...(Array.isArray(options.allowedHosts) ? options.allowedHosts : []),
@@ -469,7 +476,30 @@ export function createReviewStudioServer(options = {}) {
 
     function makePreviewCookie(c, resolved) {
       const secureAttr = isForwardedHttps(c) ? '; Secure' : '';
-      return `${cookieName}=${encodeURIComponent(`${resolved.slug}:${resolved.variant.id}`)}; Path=/; HttpOnly; SameSite=Lax${secureAttr}`;
+      const cookieSig = signPreviewCookie(slot, resolved.slug, resolved.variant.id);
+      const val = `${resolved.slug}:${resolved.variant.id}:${cookieSig}`;
+      return `${cookieName}=${encodeURIComponent(val)}; Path=/; HttpOnly; SameSite=Lax${secureAttr}`;
+    }
+
+    function readSignedPreviewCookie(cookieHeader) {
+      const values = parseCookieValues(cookieHeader, cookieName);
+      if (!values.length) return { ok: false, tampered: false, slug: null, variantId: null };
+      let verified = null;
+      for (const raw of values) {
+        const parts = raw.split(':');
+        if (parts.length !== 3) {
+          return { ok: false, tampered: true, slug: null, variantId: null };
+        }
+        const [cSlug, cVar, cSig] = parts;
+        if (!cSlug || !cVar || !cSig || !constantTimeEq(cSig, signPreviewCookie(slot, cSlug, cVar))) {
+          return { ok: false, tampered: true, slug: null, variantId: null };
+        }
+        if (verified && (verified.slug !== cSlug || verified.variantId !== cVar)) {
+          return { ok: false, tampered: true, slug: null, variantId: null };
+        }
+        verified = { slug: cSlug, variantId: cVar };
+      }
+      return { ok: true, tampered: false, slug: verified.slug, variantId: verified.variantId };
     }
 
     function isAuthorizedTarget(c, slug, variantId) {
@@ -477,8 +507,8 @@ export function createReviewStudioServer(options = {}) {
       if (qSig && constantTimeEq(qSig, signPreviewTarget(slot, slug, variantId))) {
         return { authorized: true, viaSig: true };
       }
-      const cookies = parseCookies(c.req.header('cookie'));
-      if (cookies[cookieName] === `${slug}:${variantId}`) {
+      const ck = readSignedPreviewCookie(c.req.header('cookie'));
+      if (ck.ok && ck.slug === slug && ck.variantId === variantId) {
         return { authorized: true, viaSig: false };
       }
       return { authorized: false, viaSig: false };
@@ -547,12 +577,13 @@ export function createReviewStudioServer(options = {}) {
         slug = qTarget.slice(0, idx);
         variantId = qTarget.slice(idx + 1);
       } else {
-        const cookies = parseCookies(c.req.header('cookie'));
-        const saved = cookies[cookieName];
-        if (saved && saved.includes(':')) {
-          const idx = saved.indexOf(':');
-          slug = saved.slice(0, idx);
-          variantId = saved.slice(idx + 1);
+        const ck = readSignedPreviewCookie(c.req.header('cookie'));
+        if (ck.tampered) {
+          return c.text('Forbidden: invalid preview target cookie', 403);
+        }
+        if (ck.ok) {
+          slug = ck.slug;
+          variantId = ck.variantId;
         }
       }
 

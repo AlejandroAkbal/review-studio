@@ -408,13 +408,31 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
       );
       assert.equal(directHtml.status, 200);
       const boundCookie = (directHtml.headers.get('set-cookie') || '').split(';')[0];
-      assert.equal(boundCookie, 'rs_rev_primary=untrusted-html%3Aemail');
+      assert.ok(boundCookie.startsWith('rs_rev_primary=untrusted-html%3Aemail%3A'));
 
       const followUp = await fetch(`${previewUrl}/secret`, { headers: { Cookie: boundCookie } });
       assert.equal(followUp.status, 200);
       const followUpText = await followUp.text();
       assert.ok(followUpText.includes('Invoice'));
       assert.ok(!followUpText.includes('Upstream /secret'));
+
+      // Cookie-toss (duplicate Domain cookie or tampered/unsigned cookie) must be rejected (403) and never hit sibling upstream
+      const tossedDup = await fetch(`${previewUrl}/secret`, {
+        headers: { Cookie: `${boundCookie}; rs_rev_primary=untrusted-html:baseline` },
+      });
+      assert.equal(tossedDup.status, 403);
+      assert.ok(!(await tossedDup.text()).includes('Upstream /secret'));
+
+      const tamperedSingle = await fetch(`${previewUrl}/secret`, {
+        headers: { Cookie: 'rs_rev_primary=untrusted-html:baseline' },
+      });
+      assert.equal(tamperedSingle.status, 403);
+
+      // Replaying query __rev_sig as the cookie signature must also fail (separate HMAC domain)
+      const replayedQuerySigCookie = await fetch(`${previewUrl}/secret`, {
+        headers: { Cookie: `rs_rev_primary=${encodeURIComponent(`untrusted-html:email:${studio.signPreviewTarget('primary', 'untrusted-html', 'email')}`)}` },
+      });
+      assert.equal(replayedQuerySigCookie.status, 403);
 
       // Attempting to switch to sibling baseline via ?__rev_target= (with cookie, without cookie, or with email's sig) is blocked (403)
       const switchWithCookie = await fetch(`${previewUrl}/secret?__rev_target=untrusted-html:baseline`, {
