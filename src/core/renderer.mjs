@@ -427,7 +427,10 @@ export async function renderVariantResponse({
       }
       return new Response(fs.readFileSync(sibling), {
         status: 200,
-        headers: baseHeaders(mimeForPath(sibling), { 'Cross-Origin-Resource-Policy': 'cross-origin' }),
+        headers: baseHeaders(mimeForPath(sibling), {
+          'Access-Control-Allow-Origin': '*',
+          'Cross-Origin-Resource-Policy': 'cross-origin',
+        }),
       });
     }
     const rawHtml = renderLocalFileAsHtml(variant.file, `${target.title} — ${variant.label}`);

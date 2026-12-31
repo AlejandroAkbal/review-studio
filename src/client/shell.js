@@ -625,7 +625,7 @@ window.addEventListener('message', (ev) => {
     logEvent({
       kind: 'click',
       variant: getVariant(msg.variantId)?.label || msg.variantId,
-      route: msg.path || currentRoute,
+      route: msg.path ? sanitizeRoutePath(msg.path) : currentRoute,
       scrollY: msg.scrollY || 0,
       tag: msg.tag,
       label: msg.label,
@@ -643,7 +643,7 @@ window.addEventListener('message', (ev) => {
       kind: safeCustomKind,
       detail: String(msg.detail || '').slice(0, 500),
       variant: getVariant(msg.variantId)?.label || msg.variantId,
-      route: msg.path || currentRoute,
+      route: msg.path ? sanitizeRoutePath(msg.path) : currentRoute,
       scrollY: msg.scrollY || 0,
     });
   } else if (msg.type === 'ob-review-scroll') {

@@ -331,6 +331,7 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
       const sibRes = await fetch(`${previewUrl}/__review/render/file%2Ev1/v1%2E0/~${fileSig}/app.css`);
       assert.equal(sibRes.status, 200);
       assert.equal(sibRes.headers.get('cross-origin-resource-policy'), 'cross-origin');
+      assert.equal(sibRes.headers.get('access-control-allow-origin'), '*');
       assert.ok((await sibRes.text()).includes('color: green'));
       const sibQueryRes = await fetch(`${previewUrl}/__review/render/file%2Ev1/v1%2E0/app.css?__rev_sig=${fileSig}`);
       assert.equal(sibQueryRes.status, 200);
@@ -622,6 +623,7 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
     assert.equal(sanitizeRoutePath('//127.0.0.1:19433/__review'), '/');
     assert.equal(sanitizeRoutePath('/\\evil.com'), '/');
     assert.equal(sanitizeRoutePath('/__review/api/targets'), '/');
+    assert.equal(sanitizeRoutePath('/__review/render/sample/page/~0123456789abcdef0123456789abcdef/'), '/');
     assert.equal(sanitizeRoutePath('/pricing?plan=pro#top'), '/pricing?plan=pro#top');
 
     const safeUrl1 = buildFrameUrl({ id: 'local', kind: 'proxy' }, 'primary', '//evil.com/steal');
@@ -648,6 +650,30 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
 
     await drawSnapToCanvas({ drawImage() {} }, { pngDataUrl: `data:image/png;base64,${TINY_PNG_B64}` }, 0, 0, 100, 100);
     assert.equal(imageLoaded, true);
+
+    // iframe-bridge.js cleanPath strips signed /__review/render/.../~<sig>/ paths and __rev_* query params
+    const bridgeRes = await fetch(`${previewUrl}/__review/iframe-bridge.js`);
+    assert.equal(bridgeRes.status, 200);
+    const bridgeSrc = await bridgeRes.text();
+    const cleanPathFn = bridgeSrc.match(/function cleanPath\(\)[\s\S]*?\n  \}/)?.[0];
+    assert.ok(cleanPathFn);
+    const runCleanPath = (href) => {
+      const ctx = { URL, window: { location: { href } } };
+      vm.runInNewContext(`${cleanPathFn}; this.result = cleanPath();`, ctx);
+      return ctx.result;
+    };
+    assert.equal(
+      runCleanPath('http://127.0.0.1:19434/__review/render/sample/page/~0123456789abcdef0123456789abcdef/?slot=primary'),
+      '/',
+    );
+    assert.equal(
+      runCleanPath('http://127.0.0.1:19434/__review/render/sample/page/~0123456789abcdef0123456789abcdef/#section-2'),
+      '/#section-2',
+    );
+    assert.equal(
+      runCleanPath('http://127.0.0.1:19434/pricing?__rev_target=a:b&__rev_sig=deadbeef&plan=pro'),
+      '/pricing?plan=pro',
+    );
   });
 
   it('respects REVIEW_WEBHOOK_FORMAT env var when server webhookFormat option is omitted', async () => {

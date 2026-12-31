@@ -223,77 +223,88 @@ export class ReviewStore {
     const id = `${stamp}-${crypto.randomBytes(3).toString('hex')}`;
     const dirName = `${id}-${slug}`;
     const outDir = assertPathInside(this.reviewsDir, dirName);
-    fs.mkdirSync(outDir, { recursive: true });
+    const stageDir = path.join(this.reviewsDir, `.tmp-${dirName}-${crypto.randomBytes(4).toString('hex')}`);
 
     let audioName = null;
-    if (typeof data.audioBase64 === 'string' && data.audioBase64.length > 0) {
-      const ext = ALLOWED_AUDIO_EXT.has(data.audioExt) ? data.audioExt : 'wav';
-      audioName = `audio.${ext}`;
-      fs.writeFileSync(path.join(outDir, audioName), Buffer.from(data.audioBase64, 'base64'));
-    }
-
     const savedDrawings = [];
-    validatedDrawings.forEach(({ dr, buf }, i) => {
-      const fname = `drawing-${String(i + 1).padStart(2, '0')}.png`;
-      fs.writeFileSync(path.join(outDir, fname), buf);
-      const entry = {
-        file: fname,
-        t: safeNonNeg(dr.t, 0),
-        variant: String(dr.variant || ''),
-        route: String(dr.route || ''),
-        width: Math.round(safeNonNeg(dr.width, 0)),
-        scrollY: Math.round(safeNonNeg(dr.scrollY, 0)),
-        ...(typeof dr.note === 'string' && dr.note.trim() ? { note: dr.note.trim().slice(0, 300) } : {}),
+    let meta;
+    try {
+      fs.mkdirSync(stageDir, { recursive: true });
+
+      if (typeof data.audioBase64 === 'string' && data.audioBase64.length > 0) {
+        const ext = ALLOWED_AUDIO_EXT.has(data.audioExt) ? data.audioExt : 'wav';
+        audioName = `audio.${ext}`;
+        fs.writeFileSync(path.join(stageDir, audioName), Buffer.from(data.audioBase64, 'base64'));
+      }
+
+      validatedDrawings.forEach(({ dr, buf }, i) => {
+        const fname = `drawing-${String(i + 1).padStart(2, '0')}.png`;
+        fs.writeFileSync(path.join(stageDir, fname), buf);
+        const entry = {
+          file: fname,
+          t: safeNonNeg(dr.t, 0),
+          variant: String(dr.variant || ''),
+          route: String(dr.route || ''),
+          width: Math.round(safeNonNeg(dr.width, 0)),
+          scrollY: Math.round(safeNonNeg(dr.scrollY, 0)),
+          ...(typeof dr.note === 'string' && dr.note.trim() ? { note: dr.note.trim().slice(0, 300) } : {}),
+        };
+        savedDrawings.push(entry);
+        events.push({ kind: 'drawing', ...entry });
+      });
+
+      events.sort((a, b) => safeNonNeg(a.t, 0) - safeNonNeg(b.t, 0));
+
+      const checklist = Array.isArray(data.checklist)
+        ? data.checklist
+            .slice(0, MAX_CHECKLIST)
+            .filter((c) => c && typeof c === 'object' && typeof c.label === 'string')
+            .map((c) => ({
+              id: String(c.id || ''),
+              label: c.label.slice(0, 160),
+              state: ['pass', 'flag', 'open'].includes(c.state) ? c.state : 'open',
+              note: typeof c.note === 'string' ? c.note.slice(0, 200) : '',
+            }))
+        : [];
+
+      const nowIso = new Date().toISOString();
+      meta = {
+        id,
+        dirName,
+        previewSlug: slug,
+        previewTitle: target?.title || data.previewTitle || slug,
+        channelId: target?.channelId || target?.meta?.channelId || null,
+        meta: target?.meta || null,
+        status: 'open',
+        reviewMode: audioName ? 'voice' : 'silent',
+        createdAt: nowIso,
+        durationSec: safeNonNeg(data.durationSec, 0),
+        clientWidth: Math.round(safeNonNeg(data.clientWidth, 0)),
+        clientHeight: Math.round(safeNonNeg(data.clientHeight, 0)),
+        isMobile: Boolean(data.isMobile),
+        audioFile: audioName,
+        drawings: savedDrawings,
+        checklist,
+        eventCount: events.length,
+        noteCount: events.filter((e) => e.kind === 'note').length,
+        dir: outDir,
       };
-      savedDrawings.push(entry);
-      events.push({ kind: 'drawing', ...entry });
-    });
 
-    events.sort((a, b) => safeNonNeg(a.t, 0) - safeNonNeg(b.t, 0));
-
-    const checklist = Array.isArray(data.checklist)
-      ? data.checklist
-          .slice(0, MAX_CHECKLIST)
-          .filter((c) => c && typeof c === 'object' && typeof c.label === 'string')
-          .map((c) => ({
-            id: String(c.id || ''),
-            label: c.label.slice(0, 160),
-            state: ['pass', 'flag', 'open'].includes(c.state) ? c.state : 'open',
-            note: typeof c.note === 'string' ? c.note.slice(0, 200) : '',
-          }))
-      : [];
-
-    const nowIso = new Date().toISOString();
-    const meta = {
-      id,
-      dirName,
-      previewSlug: slug,
-      previewTitle: target?.title || data.previewTitle || slug,
-      channelId: target?.channelId || target?.meta?.channelId || null,
-      meta: target?.meta || null,
-      status: 'open',
-      reviewMode: audioName ? 'voice' : 'silent',
-      createdAt: nowIso,
-      durationSec: safeNonNeg(data.durationSec, 0),
-      clientWidth: Math.round(safeNonNeg(data.clientWidth, 0)),
-      clientHeight: Math.round(safeNonNeg(data.clientHeight, 0)),
-      isMobile: Boolean(data.isMobile),
-      audioFile: audioName,
-      drawings: savedDrawings,
-      checklist,
-      eventCount: events.length,
-      noteCount: events.filter((e) => e.kind === 'note').length,
-      dir: outDir,
-    };
-
-    writeAtomicFile(path.join(outDir, 'timeline.json'), JSON.stringify({ meta, events }, null, 2));
-    writeAtomicFile(path.join(outDir, 'status.json'), JSON.stringify({
-      status: 'open',
-      updatedAt: nowIso,
-      resolvedBy: null,
-      note: '',
-    }, null, 2));
-    writeAtomicFile(path.join(outDir, 'summary.md'), buildSummaryMarkdown(meta, events, savedDrawings, audioName));
+      writeAtomicFile(path.join(stageDir, 'timeline.json'), JSON.stringify({ meta, events }, null, 2));
+      writeAtomicFile(path.join(stageDir, 'status.json'), JSON.stringify({
+        status: 'open',
+        updatedAt: nowIso,
+        resolvedBy: null,
+        note: '',
+      }, null, 2));
+      writeAtomicFile(path.join(stageDir, 'summary.md'), buildSummaryMarkdown(meta, events, savedDrawings, audioName));
+      fs.renameSync(stageDir, outDir);
+    } catch (err) {
+      try {
+        fs.rmSync(stageDir, { recursive: true, force: true });
+      } catch (_) {}
+      throw err;
+    }
 
     const record = {
       id,
@@ -373,7 +384,7 @@ export class ReviewStore {
     if (!fs.existsSync(this.reviewsDir)) return [];
     const dirs = fs
       .readdirSync(this.reviewsDir, { withFileTypes: true })
-      .filter((d) => d.isDirectory())
+      .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
       .map((d) => d.name)
       .sort()
       .reverse();

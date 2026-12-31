@@ -176,4 +176,41 @@ describe('ReviewStore lifecycle', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('rolls back partial bundles on disk write failure so retry produces exactly one complete review', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-rev-retry-'));
+    const origRename = fs.renameSync;
+    let injected = false;
+    try {
+      const store = new ReviewStore({ reviewsDir: dir });
+      fs.renameSync = function (src, dest, ...args) {
+        if (!injected && path.basename(dest) === 'summary.md' && dest.startsWith(dir + path.sep)) {
+          injected = true;
+          throw Object.assign(new Error('synthetic disk full'), { code: 'ENOSPC' });
+        }
+        return origRename.call(this, src, dest, ...args);
+      };
+      try {
+        assert.throws(
+          () => store.saveReview({ previewSlug: 'retry-app', events: [{ kind: 'note', text: 'one note' }] }),
+          /synthetic disk full/,
+        );
+      } finally {
+        fs.renameSync = origRename;
+      }
+      assert.equal(injected, true);
+      assert.equal(store.listReviews({ slug: 'retry-app' }).length, 0);
+      assert.equal(fs.readdirSync(dir).length, 0);
+
+      const retried = store.saveReview({ previewSlug: 'retry-app', events: [{ kind: 'note', text: 'one note' }] });
+      const listed = store.listReviews({ slug: 'retry-app' });
+      assert.equal(listed.length, 1);
+      const loaded = store.getReview(retried.id);
+      assert.ok(loaded.summary.includes('one note'));
+      assert.equal(loaded.events[0].text, 'one note');
+    } finally {
+      fs.renameSync = origRename;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

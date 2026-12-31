@@ -45,6 +45,9 @@ if (!window.__RS_BRIDGE_LOADED__) {
     u.searchParams.delete('__rev_target');
     u.searchParams.delete('__rev_shell');
     u.searchParams.delete('__rev_sig');
+    if (u.pathname === '/__review' || u.pathname.startsWith('/__review/')) {
+      return `/${u.hash}`;
+    }
     return u.pathname + u.search + u.hash;
   }
 
