@@ -659,6 +659,7 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
     ];
     const timers = new Map();
     let timerSeq = 0;
+    const historyLog = [];
     const sandbox = {
       URL,
       Image: FakeImage,
@@ -688,7 +689,7 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
       pendingCaptures: new Map(),
       broadcastRecordingState() {},
       updateRouteDisplay(p) { sandbox.currentRoute = p; },
-      recordRouteInHistory() {},
+      recordRouteInHistory(p) { historyLog.push(p); },
       logEvent() {},
       framePrimary: fakeFramePrimary,
       frameCompare: fakeFrameCompare,
@@ -776,6 +777,61 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
     loadFrame('primary', 'dir', '/', { replace: true });
     assert.equal(posted.length, 0);
     assert.ok(fakeFramePrimary.src.includes('__rev_target=demo-app%3Adir'));
+
+    // Compare mode with inline baseline + directory candidate: navigating candidate to /about.html must NOT reload inline or bounce candidate back to /
+    sandbox.compareOn = true;
+    sandbox.activeVariantId = 'dir';
+    sandbox.compareVariantId = 'inline';
+    sandbox.currentRoute = '/';
+    sandbox.lastCompareRoute = '/';
+    historyLog.length = 0;
+    loadFrame('compare', 'inline', '/');
+    const inlineSrcBefore = fakeFrameCompare.src;
+    loadFrame('primary', 'dir', '/');
+    const dirSrcBefore = fakeFramePrimary.src;
+    posted.length = 0;
+    listeners.window.message({
+      source: fakeFramePrimary.contentWindow,
+      origin: 'http://127.0.0.1:19434',
+      data: { type: 'ob-review-route', path: '/about.html', variantId: 'dir' },
+    });
+    assert.equal(sandbox.currentRoute, '/about.html');
+    assert.deepEqual(historyLog, ['/about.html']);
+    assert.equal(fakeFrameCompare.src, inlineSrcBefore);
+    assert.equal(posted.length, 0);
+
+    // Inline baseline reporting / (e.g. after Compare opens while candidate is on /about.html) must NOT reset candidate or route display
+    listeners.window.message({
+      source: fakeFrameCompare.contentWindow,
+      origin: 'null',
+      data: { type: 'ob-review-route', path: '/', variantId: 'inline' },
+    });
+    assert.equal(sandbox.currentRoute, '/about.html');
+    assert.deepEqual(historyLog, ['/about.html']);
+    assert.equal(fakeFramePrimary.src, dirSrcBefore);
+    assert.equal(posted.length, 0);
+
+    // Compare mode with two routable variants (proxy baseline + dir candidate) still syncs routes between panes
+    sandbox.compareVariantId = 'proxy';
+    loadFrame('compare', 'proxy', '/');
+    listeners.window.message({
+      source: fakeFrameCompare.contentWindow,
+      origin: 'http://127.0.0.1:19436',
+      data: { type: 'ob-review-route', path: '/', variantId: 'proxy' },
+    });
+    sandbox.lastCompareRoute = '/';
+    posted.length = 0;
+    listeners.window.message({
+      source: fakeFramePrimary.contentWindow,
+      origin: 'http://127.0.0.1:19434',
+      data: { type: 'ob-review-route', path: '/pricing', variantId: 'dir' },
+    });
+    assert.equal(sandbox.currentRoute, '/pricing');
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].slot, 'compare');
+    assert.equal(posted[0].msg.type, 'ob-review-nav-replace');
+    assert.ok(posted[0].msg.url.includes('/pricing'));
+    sandbox.compareOn = false;
 
     assert.equal(sanitizeRoutePath('//evil.com/phish'), '/');
     assert.equal(sanitizeRoutePath('//127.0.0.1:19433/__review'), '/');

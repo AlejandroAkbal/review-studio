@@ -226,7 +226,7 @@ function buildFrameUrl(variant, slot, routePath = '/') {
   const cleanRoute = sanitizeRoutePath(routePath);
   const baseOrigin = slotOrigin(slot);
   const sig = slot === 'compare' ? variant.compareSig : variant.primarySig;
-  if (variant.kind === 'file' || variant.kind === 'html' || variant.kind === 'markdown') {
+  if (isSandboxedVariant(variant)) {
     const sigSeg = variant.kind === 'file' && sig ? `/~${encodeURIComponent(sig)}/` : variant.kind === 'file' ? '/' : '';
     const u = new URL(`/__review/render/${encodeURIComponent(BOOT.slug)}/${encodeURIComponent(variant.id)}${sigSeg}`, baseOrigin);
     u.searchParams.set('slot', slot);
@@ -562,8 +562,10 @@ function initHeader() {
       if (recording && strokes.length) await captureAnnotatedSnapshot();
       updateRouteDisplay(nextPath);
       recordRouteInHistory(nextPath);
-      loadFrame('primary', activeVariantId, nextPath, { replace: true });
-      if (compareOn) {
+      if (!isSandboxedVariant(getVariant(activeVariantId))) {
+        loadFrame('primary', activeVariantId, nextPath, { replace: true });
+      }
+      if (compareOn && !isSandboxedVariant(getVariant(compareVariantId))) {
         lastCompareRoute = nextPath;
         loadFrame('compare', compareVariantId, nextPath, { replace: true });
       }
@@ -582,8 +584,10 @@ function initHeader() {
     syncBackButton();
     suppressHistoryPushUntil = Date.now() + 1200;
     updateRouteDisplay(prevPath);
-    loadFrame('primary', activeVariantId, prevPath, { replace: true });
-    if (compareOn) {
+    if (!isSandboxedVariant(getVariant(activeVariantId))) {
+      loadFrame('primary', activeVariantId, prevPath, { replace: true });
+    }
+    if (compareOn && !isSandboxedVariant(getVariant(compareVariantId))) {
       lastCompareRoute = prevPath;
       loadFrame('compare', compareVariantId, prevPath, { replace: true });
     }
@@ -646,28 +650,37 @@ window.addEventListener('message', (ev) => {
     const slot = trustedSlot;
     frameReady[slot] = true;
 
+    const slotFixed = isSlotSandboxed(slot);
     const wasExpected = expectedReplace[slot] === clean;
-    if (wasExpected) expectedReplace[slot] = null;
+    if (wasExpected || slotFixed) expectedReplace[slot] = null;
 
     if (slot === 'primary') {
-      const changed = clean !== currentRoute;
-      updateRouteDisplay(clean);
-      if (changed && !wasExpected) recordRouteInHistory(clean);
-      if (compareOn && clean !== lastCompareRoute && !clean.startsWith('/__review')) {
-        lastCompareRoute = clean;
-        loadFrame('compare', compareVariantId, clean, { replace: true });
+      if (!slotFixed) {
+        const changed = clean !== currentRoute;
+        updateRouteDisplay(clean);
+        if (changed && !wasExpected) recordRouteInHistory(clean);
+        const compareFixed = isSandboxedVariant(getVariant(compareVariantId));
+        if (compareOn && !compareFixed && clean !== lastCompareRoute && !clean.startsWith('/__review')) {
+          lastCompareRoute = clean;
+          loadFrame('compare', compareVariantId, clean, { replace: true });
+        }
       }
     } else if (slot === 'compare') {
-      const changed = clean !== lastCompareRoute;
-      lastCompareRoute = clean;
-      if (compareOn && changed && !wasExpected && clean !== currentRoute && !clean.startsWith('/__review')) {
-        updateRouteDisplay(clean);
-        recordRouteInHistory(clean);
-        loadFrame('primary', activeVariantId, clean, { replace: true });
+      if (!slotFixed) {
+        const changed = clean !== lastCompareRoute;
+        lastCompareRoute = clean;
+        const primaryFixed = isSandboxedVariant(getVariant(activeVariantId));
+        if (compareOn && changed && !wasExpected && clean !== currentRoute && !clean.startsWith('/__review')) {
+          updateRouteDisplay(clean);
+          recordRouteInHistory(clean);
+          if (!primaryFixed) {
+            loadFrame('primary', activeVariantId, clean, { replace: true });
+          }
+        }
       }
     }
     broadcastRecordingState();
-    if (recording && !paused && !wasExpected) {
+    if (recording && !paused && !wasExpected && !slotFixed) {
       logEvent({
         kind: 'route',
         variant: getVariant(msg.variantId)?.label || msg.variantId,
