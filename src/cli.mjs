@@ -53,7 +53,81 @@ function toArray(val) {
   return Array.isArray(val) ? val : [val];
 }
 
+export function parsePortFlag(name, raw) {
+  if (raw === undefined) return undefined;
+  if (raw === true || !String(raw).trim()) {
+    throw new Error(`Invalid --${name} value: expected a port number (1-65535)`);
+  }
+  const str = String(raw).trim();
+  if (!/^\d+$/.test(str)) {
+    throw new Error(`Invalid --${name} value "${raw}": expected a port number (1-65535)`);
+  }
+  const num = Number(str);
+  if (!Number.isInteger(num) || num < 1 || num > 65535) {
+    throw new Error(`Invalid --${name} value "${raw}": must be between 1 and 65535`);
+  }
+  return num;
+}
+
+export function parseSinceFlag(raw) {
+  if (raw === undefined) return null;
+  if (raw === true || !String(raw).trim()) {
+    throw new Error('Invalid --since value: expected an ISO-8601 timestamp');
+  }
+  const ms = Date.parse(String(raw));
+  if (Number.isNaN(ms)) {
+    throw new Error(`Invalid --since date: ${raw}`);
+  }
+  return ms;
+}
+
+export function createSseParser(onEvent) {
+  let buf = '';
+  let eventName = '';
+  let dataLines = [];
+
+  const flushEvent = () => {
+    if (dataLines.length > 0) {
+      onEvent({ event: eventName || 'message', data: dataLines.join('\n') });
+    }
+    eventName = '';
+    dataLines = [];
+  };
+
+  return {
+    feed(chunk) {
+      buf += chunk;
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() ?? '';
+      for (const line of lines) {
+        if (line === '') {
+          flushEvent();
+        } else if (line.startsWith(':')) {
+          // SSE comment / heartbeat
+        } else if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          const val = line.slice(5);
+          dataLines.push(val.startsWith(' ') ? val.slice(1) : val);
+        }
+      }
+    },
+    end() {
+      if (buf) {
+        const tail = buf.replace(/\r$/, '');
+        buf = '';
+        if (tail.startsWith('data:')) {
+          const val = tail.slice(5);
+          dataLines.push(val.startsWith(' ') ? val.slice(1) : val);
+        }
+      }
+      flushEvent();
+    },
+  };
+}
+
 function readTokenForCli(dataDir, flags) {
+  if (flags['api-token']) return String(flags['api-token']);
   if (flags.token) return String(flags.token);
   if (process.env.REVIEW_API_TOKEN) return process.env.REVIEW_API_TOKEN;
   const p = path.join(dataDir, '.review-studio-token');
@@ -127,17 +201,17 @@ async function cmdServe(positionals, flags) {
   const server = createReviewStudioServer({
     dataDir,
     host: flags.host ? String(flags.host) : undefined,
-    port: flags.port ? Number(flags.port) : undefined,
-    previewPort: flags['preview-port'] ? Number(flags['preview-port']) : undefined,
-    comparePort: flags['compare-port'] ? Number(flags['compare-port']) : undefined,
-    previewHttpsPort: flags['preview-https-port'] ? Number(flags['preview-https-port']) : undefined,
-    compareHttpsPort: flags['compare-https-port'] ? Number(flags['compare-https-port']) : undefined,
+    port: parsePortFlag('port', flags.port),
+    previewPort: parsePortFlag('preview-port', flags['preview-port']),
+    comparePort: parsePortFlag('compare-port', flags['compare-port']),
+    previewHttpsPort: parsePortFlag('preview-https-port', flags['preview-https-port']),
+    compareHttpsPort: parsePortFlag('compare-https-port', flags['compare-https-port']),
     allowedHosts: flags['allowed-hosts'] ? String(flags['allowed-hosts']).split(',') : [],
     apiToken: flags['api-token'] ? String(flags['api-token']) : '',
     allowRemote: !flags['no-remote'],
     webhookUrl: flags['webhook-url'] ? String(flags['webhook-url']) : '',
     webhookSecretPath: flags['webhook-secret-file'] ? String(flags['webhook-secret-file']) : '',
-    webhookFormat: flags['webhook-format'] ? String(flags['webhook-format']) : 'generic',
+    webhookFormat: flags['webhook-format'] ? String(flags['webhook-format']) : '',
     onReviewCmd: flags['on-review'] ? String(flags['on-review']) : '',
     transcribeCmd: flags['transcribe-cmd'] ? String(flags['transcribe-cmd']) : '',
   });
@@ -330,6 +404,7 @@ async function cmdReviews(positionals, flags) {
   if (sub === 'wait') {
     const base = serverUrl || `http://127.0.0.1:${process.env.REVIEW_PORT || 19433}`;
     const targetSlug = flags.slug ? String(flags.slug) : null;
+    const sinceMs = parseSinceFlag(flags.since);
 
     // Subscribe to SSE FIRST so no review saved during the --since replay window can be missed
     const res = await fetch(`${base}/__review/api/events`, {
@@ -340,47 +415,48 @@ async function cmdReviews(positionals, flags) {
       process.exit(1);
     }
 
-    if (flags.since) {
-      const sinceMs = Date.parse(String(flags.since));
-      if (!Number.isNaN(sinceMs)) {
-        const qs = new URLSearchParams({ status: 'open', limit: '20' });
-        if (targetSlug) qs.set('slug', targetSlug);
-        const existing = await fetchJsonOrFail(`${base}/__review/api/reviews?${qs.toString()}`);
-        const match = (existing.reviews || []).find((r) => r.createdAt && Date.parse(r.createdAt) >= sinceMs);
-        if (match) {
-          try { await res.body.cancel(); } catch (_) {}
-          const detail = await fetchJsonOrFail(`${base}/__review/api/reviews/${encodeURIComponent(match.dirName)}`);
-          console.log(JSON.stringify(detail.review || match, null, 2));
-          process.exit(0);
-        }
+    if (sinceMs !== null) {
+      const qs = new URLSearchParams({ status: 'open', limit: '20' });
+      if (targetSlug) qs.set('slug', targetSlug);
+      const existing = await fetchJsonOrFail(`${base}/__review/api/reviews?${qs.toString()}`);
+      const match = (existing.reviews || []).find((r) => r.createdAt && Date.parse(r.createdAt) >= sinceMs);
+      if (match) {
+        try { await res.body.cancel(); } catch (_) {}
+        const detail = await fetchJsonOrFail(`${base}/__review/api/reviews/${encodeURIComponent(match.dirName)}`);
+        console.log(JSON.stringify(detail.review || match, null, 2));
+        process.exit(0);
       }
     }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
-    let buf = '';
-    let eventName = '';
+    let matchedPayload = null;
+    const parser = createSseParser(({ event, data }) => {
+      if (matchedPayload || event !== 'review_saved') return;
+      let payload;
+      try {
+        payload = JSON.parse(data);
+      } catch {
+        return;
+      }
+      if (!payload || typeof payload !== 'object') return;
+      if (!targetSlug || payload.slug === targetSlug) {
+        matchedPayload = payload;
+      }
+    });
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split('\n');
-      buf = lines.pop() || '';
-      for (const line of lines) {
-        if (line.startsWith('event:')) {
-          eventName = line.slice(6).trim();
-        } else if (line.startsWith('data:')) {
-          const raw = line.slice(5).trim();
-          if (eventName === 'review_saved') {
-            const payload = JSON.parse(raw);
-            if (!targetSlug || payload.slug === targetSlug) {
-              const detail = await fetchJsonOrFail(`${base}/__review/api/reviews/${encodeURIComponent(payload.dirName)}`);
-              console.log(JSON.stringify(detail.review || payload, null, 2));
-              process.exit(0);
-            }
-          }
-          eventName = '';
-        }
+      if (done) {
+        parser.end();
+      } else {
+        parser.feed(decoder.decode(value, { stream: true }));
       }
+      if (matchedPayload) {
+        try { await reader.cancel(); } catch (_) {}
+        const detail = await fetchJsonOrFail(`${base}/__review/api/reviews/${encodeURIComponent(matchedPayload.dirName)}`);
+        console.log(JSON.stringify(detail.review || matchedPayload, null, 2));
+        process.exit(0);
+      }
+      if (done) break;
     }
     console.error('Review Studio event stream closed before a review arrived.');
     process.exit(1);
@@ -406,7 +482,13 @@ async function main() {
     const studioUrl = flags['studio-url']
       ? String(flags['studio-url'])
       : `http://127.0.0.1:${process.env.REVIEW_PORT || 19433}`;
-    await startMcpServer({ dataDir, studioUrl });
+    const apiToken = flags['api-token'] ? String(flags['api-token']) : flags.token ? String(flags.token) : '';
+    await startMcpServer({
+      dataDir,
+      studioUrl,
+      apiToken,
+      allowRemote: !flags['no-remote'],
+    });
   } else if (cmd === 'targets') {
     await cmdTargets(positionals.slice(1), flags);
   } else if (cmd === 'reviews') {

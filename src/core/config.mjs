@@ -1,5 +1,7 @@
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 
 export const DEFAULT_VIEWPORTS = [
@@ -45,6 +47,36 @@ export function safeJsonForScript(obj) {
     .replace(/\u2029/g, '\\u2029');
 }
 
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const FORBIDDEN_VARIANT_HEADERS = new Set([
+  'host',
+  'connection',
+  'keep-alive',
+  'transfer-encoding',
+  'content-length',
+  'upgrade',
+  'te',
+  'trailer',
+]);
+
+export function writeAtomicFile(filePath, content, { mode } = {}) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    const opts = { encoding: 'utf8' };
+    if (mode !== undefined) opts.mode = mode;
+    fs.writeFileSync(tmp, content, opts);
+    if (mode !== undefined) fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch (_) {}
+    throw err;
+  }
+}
+
 export function assertPathInside(rootDir, targetPath) {
   const resolvedRoot = path.resolve(rootDir);
   const resolvedTarget = path.resolve(rootDir, targetPath);
@@ -52,15 +84,32 @@ export function assertPathInside(rootDir, targetPath) {
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
     throw new Error(`Path escapes allowed directory: ${targetPath}`);
   }
-  // If both exist on disk, verify realpaths to defeat symlink escapes
-  if (fs.existsSync(resolvedRoot) && fs.existsSync(resolvedTarget)) {
+  // Walk up to the nearest existing ancestor so symlinked parent dirs and dangling symlinks cannot escape
+  if (fs.existsSync(resolvedRoot)) {
     const realRoot = fs.realpathSync(resolvedRoot);
-    const realTarget = fs.realpathSync(resolvedTarget);
-    const realRel = path.relative(realRoot, realTarget);
-    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
-      throw new Error(`Symlink escapes allowed directory: ${targetPath}`);
+    let probe = resolvedTarget;
+    while (true) {
+      let lstat = null;
+      try {
+        lstat = fs.lstatSync(probe);
+      } catch (_) {}
+      if (lstat) {
+        if (!fs.existsSync(probe)) {
+          throw new Error(`Symlink escapes allowed directory: ${targetPath}`);
+        }
+        const realProbe = fs.realpathSync(probe);
+        const suffix = path.relative(probe, resolvedTarget);
+        const effectiveTarget = suffix ? path.resolve(realProbe, suffix) : realProbe;
+        const realRel = path.relative(realRoot, effectiveTarget);
+        if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+          throw new Error(`Symlink escapes allowed directory: ${targetPath}`);
+        }
+        return probe === resolvedTarget ? realProbe : resolvedTarget;
+      }
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
     }
-    return realTarget;
   }
   return resolvedTarget;
 }
@@ -71,21 +120,100 @@ export function hasDotSegment(relPath) {
     .some((seg) => seg.startsWith('.') && seg !== '.');
 }
 
+function isMetadataIpv4Octets(a, b, c, d) {
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+  return false;
+}
+
+function parseIpv6Groups(ip) {
+  if (net.isIP(ip) !== 6) return null;
+  const halves = ip.split('::');
+  if (halves.length > 2) return null;
+
+  const parseSide = (side) => {
+    if (!side) return [];
+    const parts = side.split(':');
+    const out = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (part.includes('.')) {
+        if (i !== parts.length - 1 || net.isIP(part) !== 4) return null;
+        const octs = part.split('.').map(Number);
+        out.push((octs[0] << 8) | octs[1], (octs[2] << 8) | octs[3]);
+      } else {
+        const val = parseInt(part, 16);
+        if (!Number.isFinite(val) || val < 0 || val > 0xffff) return null;
+        out.push(val);
+      }
+    }
+    return out;
+  };
+
+  const left = parseSide(halves[0]);
+  const right = halves.length === 2 ? parseSide(halves[1]) : [];
+  if (!left || !right) return null;
+
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array(missing).fill(0), ...right];
+}
+
 export function isMetadataIp(ipRaw) {
-  const ip = String(ipRaw || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const ip = String(ipRaw || '')
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/%.*$/, '')
+    .replace(/\.+$/, '');
   if (!ip) return false;
   if (BLOCKED_HOSTS.has(ip)) return true;
-  if (ip.startsWith('169.254.')) return true;
-  // IPv4-mapped IPv6 in dotted or hex form (::ffff:169.254.x.x or ::ffff:a9fe:xxxx)
-  if (ip.startsWith('::ffff:169.254.') || ip.startsWith('::ffff:a9fe:')) return true;
-  if (ip.startsWith('0:0:0:0:0:ffff:a9fe:') || ip.startsWith('0:0:0:0:0:ffff:169.254.')) return true;
-  if (ip === 'fd00:ec2::254') return true;
+
+  const ipVer = net.isIP(ip);
+  if (ipVer === 4) {
+    const [a, b, c, d] = ip.split('.').map(Number);
+    return isMetadataIpv4Octets(a, b, c, d);
+  }
+  if (ipVer === 6) {
+    const g = parseIpv6Groups(ip);
+    if (!g) return false;
+    // fe80::/10 link-local IPv6
+    if ((g[0] & 0xffc0) === 0xfe80) return true;
+    // fd00:ec2::254 AWS IPv6 IMDS
+    if (
+      g[0] === 0xfd00 &&
+      g[1] === 0x0ec2 &&
+      g[2] === 0 &&
+      g[3] === 0 &&
+      g[4] === 0 &&
+      g[5] === 0 &&
+      g[6] === 0 &&
+      g[7] === 0x0254
+    ) {
+      return true;
+    }
+    // Embedded IPv4 prefixes: ::ffff:0:0/96, ::/96, 64:ff9b::/96, ::ffff:0:0:0/96
+    const isMapped = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff;
+    const isCompat = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+    const isNat64 = g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+    const isTranslated = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0;
+    if (isMapped || isCompat || isNat64 || isTranslated) {
+      const a = g[6] >> 8;
+      const b = g[6] & 0xff;
+      const c = g[7] >> 8;
+      const d = g[7] & 0xff;
+      return isMetadataIpv4Octets(a, b, c, d);
+    }
+  }
   return false;
 }
 
 export function isLoopbackHost(hostRaw) {
   const host = String(hostRaw || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.startsWith('127.');
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+  return net.isIP(host) === 4 && host.startsWith('127.');
 }
 
 export function validateUpstreamUrl(rawUrl, { allowRemote = true } = {}) {
@@ -97,6 +225,9 @@ export function validateUpstreamUrl(rawUrl, { allowRemote = true } = {}) {
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Unsupported URL protocol: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Upstream URL must not contain credentials');
   }
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!host || isMetadataIp(host)) {
@@ -128,7 +259,7 @@ export async function verifyUpstreamDns(parsedUrl) {
   }
 }
 
-function normalizeVariant(v, idx) {
+function normalizeVariant(v, idx, { allowRemote = true } = {}) {
   if (!v || typeof v !== 'object') {
     throw new Error(`Variant #${idx + 1} must be an object`);
   }
@@ -142,7 +273,7 @@ function normalizeVariant(v, idx) {
 
   let sourceCount = 0;
   if (typeof v.url === 'string' && v.url.trim()) {
-    const parsed = validateUpstreamUrl(v.url.trim(), { allowRemote: true });
+    const parsed = validateUpstreamUrl(v.url.trim(), { allowRemote });
     out.url = v.url.trim();
     out.kind = 'proxy';
     if (parsed.pathname && parsed.pathname !== '/') {
@@ -176,14 +307,37 @@ function normalizeVariant(v, idx) {
   }
 
   if (v.headers && typeof v.headers === 'object' && !Array.isArray(v.headers)) {
-    out.headers = Object.fromEntries(
-      Object.entries(v.headers).map(([k, val]) => [String(k), String(val)]),
-    );
+    const cleanHeaders = {};
+    for (const [rawKey, rawVal] of Object.entries(v.headers)) {
+      const k = String(rawKey).trim();
+      const val = String(rawVal);
+      if (!k || !HEADER_NAME_RE.test(k) || FORBIDDEN_VARIANT_HEADERS.has(k.toLowerCase())) {
+        throw new Error(`Invalid header name "${k}" for variant "${id}"`);
+      }
+      if (/[\r\n\0]/.test(val)) {
+        throw new Error(`Invalid header value for "${k}" in variant "${id}"`);
+      }
+      cleanHeaders[k] = val;
+    }
+    out.headers = cleanHeaders;
   }
   if (typeof v.theme === 'string' && v.theme.trim()) out.theme = v.theme.trim().slice(0, 40);
   if (typeof v.injectCss === 'string' && v.injectCss.trim()) out.injectCss = v.injectCss;
   if (typeof v.injectJs === 'string' && v.injectJs.trim()) out.injectJs = v.injectJs;
-  if (typeof v.entry === 'string' && v.entry.trim()) out.entry = v.entry.trim();
+  if (typeof v.entry === 'string' && v.entry.trim()) {
+    const entry = v.entry.trim();
+    if (
+      entry.includes('\0') ||
+      path.isAbsolute(entry) ||
+      entry.startsWith('/') ||
+      entry.includes('\\') ||
+      entry.split('/').some((seg) => seg === '..' || seg === '.') ||
+      hasDotSegment(entry)
+    ) {
+      throw new Error(`Invalid entry path for variant "${id}": ${entry}`);
+    }
+    out.entry = entry;
+  }
 
   return out;
 }
@@ -237,7 +391,7 @@ function normalizeChecklist(list) {
     .filter(Boolean);
 }
 
-export function normalizeTarget(slugRaw, input, { allowPrivileged = false } = {}) {
+export function normalizeTarget(slugRaw, input, { allowPrivileged = false, allowRemote = true } = {}) {
   const slug = sanitizeSlug(slugRaw, '');
   if (!slug) throw new Error('Target slug is required (alphanumeric, -, _, .)');
   if (!input || typeof input !== 'object') throw new Error('Target definition must be an object');
@@ -245,7 +399,7 @@ export function normalizeTarget(slugRaw, input, { allowPrivileged = false } = {}
     throw new Error(`Target "${slug}" must include at least one variant`);
   }
 
-  const variants = input.variants.map((v, idx) => normalizeVariant(v, idx));
+  const variants = input.variants.map((v, idx) => normalizeVariant(v, idx, { allowRemote }));
   const target = {
     title: String(input.title || slug).trim().slice(0, 120),
     description: typeof input.description === 'string' ? input.description.trim().slice(0, 400) : '',
@@ -274,7 +428,10 @@ export function normalizeTarget(slugRaw, input, { allowPrivileged = false } = {}
       url: typeof input.webhook.url === 'string' ? input.webhook.url.trim() : '',
       secretPath: typeof input.webhook.secretPath === 'string' ? input.webhook.secretPath.trim() : '',
       secret: typeof input.webhook.secret === 'string' ? input.webhook.secret : '',
-      format: input.webhook.format === 'openbot' ? 'openbot' : 'generic',
+      ...(input.webhook.format ? { format: input.webhook.format === 'openbot' ? 'openbot' : 'generic' } : {}),
+      ...(typeof input.webhook.eventType === 'string' && input.webhook.eventType.trim()
+        ? { eventType: input.webhook.eventType.trim().slice(0, 120) }
+        : {}),
     };
   }
   if (allowPrivileged && typeof input.onReviewCmd === 'string' && input.onReviewCmd.trim()) {
@@ -282,6 +439,18 @@ export function normalizeTarget(slugRaw, input, { allowPrivileged = false } = {}
   }
 
   return { slug, target };
+}
+
+function redactUrlCredentials(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (!u.username && !u.password) return rawUrl;
+    u.username = '';
+    u.password = '';
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
 }
 
 export function redactTargetForApi(target) {
@@ -298,7 +467,7 @@ export function redactTargetForApi(target) {
       label: v.label,
       kind: v.kind,
       baseline: Boolean(v.baseline),
-      ...(v.url ? { url: v.url } : {}),
+      ...(v.url ? { url: redactUrlCredentials(v.url) } : {}),
       ...(v.initialPath ? { initialPath: v.initialPath } : {}),
       ...(v.theme ? { theme: v.theme } : {}),
     })),
@@ -344,10 +513,7 @@ export class TargetStore {
   _persist(cfg) {
     this._memoryConfig = cfg;
     if (!this.targetsPath) return;
-    fs.mkdirSync(path.dirname(this.targetsPath), { recursive: true });
-    const tmp = `${this.targetsPath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, this.targetsPath);
+    writeAtomicFile(this.targetsPath, JSON.stringify(cfg, null, 2) + '\n');
   }
 
   list() {
@@ -398,7 +564,10 @@ export class TargetStore {
   upsert(slugRaw, input, { setDefault = false, allowPrivileged = false } = {}) {
     const cfg = this.load();
     const existing = cfg.targets[sanitizeSlug(slugRaw, '')];
-    const { slug, target } = normalizeTarget(slugRaw, input, { allowPrivileged });
+    const { slug, target } = normalizeTarget(slugRaw, input, {
+      allowPrivileged,
+      allowRemote: this.allowRemote,
+    });
     // Preserve config-only privileged fields when updated via non-privileged API/MCP
     if (!allowPrivileged && existing) {
       if (existing.webhook) target.webhook = existing.webhook;

@@ -98,12 +98,33 @@ export function mimeForPath(filePath) {
   return MIME_BY_EXT[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
 }
 
+function resolveNearestExisting(p) {
+  const abs = path.resolve(p);
+  let probe = abs;
+  while (true) {
+    if (fs.existsSync(probe)) {
+      const realProbe = fs.realpathSync(probe);
+      const suffix = path.relative(probe, abs);
+      return suffix ? path.resolve(realProbe, suffix) : realProbe;
+    }
+    const parent = path.dirname(probe);
+    if (parent === probe) return abs;
+    probe = parent;
+  }
+}
+
 export function isPathInsideDir(parentDir, candidatePath) {
   if (!parentDir || !candidatePath) return false;
-  const root = fs.existsSync(parentDir) ? fs.realpathSync(parentDir) : path.resolve(parentDir);
-  const target = fs.existsSync(candidatePath) ? fs.realpathSync(candidatePath) : path.resolve(candidatePath);
+  const root = resolveNearestExisting(parentDir);
+  const target = resolveNearestExisting(candidatePath);
   const rel = path.relative(root, target);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function lastTagIndex(html, regex) {
+  let idx = -1;
+  for (const m of html.matchAll(regex)) idx = m.index;
+  return idx;
 }
 
 export function stripRevQueryParams(rawSearch) {
@@ -121,15 +142,15 @@ export function injectBridge(html, { slot, slug, variantId, shellOrigin, theme =
   if (theme) {
     const safeTheme = escapeHtml(theme);
     if (/data-theme="[^"]*"/i.test(out)) {
-      out = out.replace(/data-theme="[^"]*"/i, `data-theme="${safeTheme}"`);
+      out = out.replace(/data-theme="[^"]*"/i, () => `data-theme="${safeTheme}"`);
     } else if (/<html\b/i.test(out)) {
-      out = out.replace(/<html(\b[^>]*)>/i, `<html$1 data-theme="${safeTheme}">`);
+      out = out.replace(/<html(\b[^>]*)>/i, (_, attrs) => `<html${attrs} data-theme="${safeTheme}">`);
     }
   }
 
   if (injectCss) {
     const styleTag = `<style data-review-studio-css>${injectCss.replace(/<\/style/gi, '<\\/style')}</style>`;
-    const headIdx = out.lastIndexOf('</head>');
+    const headIdx = lastTagIndex(out, /<\/head\s*>/gi);
     out = headIdx !== -1 ? out.slice(0, headIdx) + styleTag + out.slice(headIdx) : styleTag + out;
   }
 
@@ -138,7 +159,7 @@ export function injectBridge(html, { slot, slug, variantId, shellOrigin, theme =
     ? `<script data-review-studio-js>${injectJs.replace(/<\/script/gi, '<\\/script')}</script>`
     : '';
   const snippet = `<script>window.__RS_BRIDGE_CFG__=${cfg};</script><script type="module" src="/__review/iframe-bridge.js"></script>${customJs}`;
-  const idx = out.lastIndexOf('</body>');
+  const idx = lastTagIndex(out, /<\/body\s*>/gi);
   if (idx !== -1) return out.slice(0, idx) + snippet + out.slice(idx);
   return out + snippet;
 }
@@ -297,6 +318,15 @@ export function buildSafeUpstreamUrl(upstreamBase, reqPathname, reqSearch) {
   return forwardUrl;
 }
 
+function parseConnectionHeader(val) {
+  return new Set(
+    String(val || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
 export async function renderVariantResponse({
   c,
   resolved,
@@ -426,9 +456,22 @@ export async function renderVariantResponse({
       }
     }
     if (!fs.existsSync(targetFile) || !fs.statSync(targetFile).isFile()) {
-      const fallback = assertPathInside(variant.dir, variant.entry || 'index.html');
-      if (!path.extname(relPath) && fs.existsSync(fallback)) {
-        targetFile = fallback;
+      if (!path.extname(relPath)) {
+        const fallbackEntry = variant.entry || 'index.html';
+        if (hasDotSegment(fallbackEntry)) {
+          return c.text('Forbidden path', 403);
+        }
+        let fallback;
+        try {
+          fallback = assertPathInside(variant.dir, fallbackEntry);
+        } catch {
+          return c.text('Forbidden path', 403);
+        }
+        if (fs.existsSync(fallback) && fs.statSync(fallback).isFile()) {
+          targetFile = fallback;
+        } else {
+          return c.text('File not found', 404);
+        }
       } else {
         return c.text('File not found', 404);
       }
@@ -462,15 +505,23 @@ export async function renderVariantResponse({
       return c.text(`Blocked upstream path: ${err.message}`, 403);
     }
 
+    const reqHeaders = c.req.header();
+    const reqConnectionTokens = parseConnectionHeader(reqHeaders.connection);
     const outHeaders = new Headers();
-    for (const [k, v] of Object.entries(c.req.header())) {
+    for (const [k, v] of Object.entries(reqHeaders)) {
       const lk = k.toLowerCase();
       if (
         HOP_HEADERS.has(lk) ||
+        reqConnectionTokens.has(lk) ||
         lk === 'accept-encoding' ||
         lk === 'cookie' ||
         lk === 'if-none-match' ||
-        lk === 'if-modified-since'
+        lk === 'if-modified-since' ||
+        lk === 'forwarded' ||
+        lk.startsWith('x-forwarded-') ||
+        lk.startsWith('tailscale-') ||
+        lk.startsWith('x-webauth-') ||
+        lk.startsWith('x-review-studio-')
       ) {
         continue;
       }
@@ -508,18 +559,25 @@ export async function renderVariantResponse({
       return c.text(`Upstream unreachable: ${err?.message || 'fetch failed'}`, 502);
     }
 
+    const respConnectionTokens = parseConnectionHeader(upstreamRes.headers.get('connection'));
     const respHeaders = new Headers();
     upstreamRes.headers.forEach((v, k) => {
       const lk = k.toLowerCase();
-      if (HOP_HEADERS.has(lk) || lk === 'set-cookie') return;
+      if (HOP_HEADERS.has(lk) || respConnectionTokens.has(lk) || lk === 'set-cookie') return;
       if (lk === 'location') {
+        const trimmed = v.trim();
+        if (!trimmed || trimmed.startsWith('//')) return;
         try {
-          const loc = new URL(v, forwardUrl);
+          const loc = new URL(trimmed, forwardUrl);
+          if (loc.protocol !== 'http:' && loc.protocol !== 'https:') return;
           if (loc.origin === upstreamBase.origin) {
-            respHeaders.set('location', loc.pathname + loc.search + loc.hash);
+            const safePath = loc.pathname.replace(/^\/+/, '/') || '/';
+            respHeaders.set('location', safePath + loc.search + loc.hash);
             return;
           }
+          respHeaders.set('location', loc.href);
         } catch (_) {}
+        return;
       }
       respHeaders.set(k, v);
     });
@@ -527,7 +585,11 @@ export async function renderVariantResponse({
     respHeaders.set('cache-control', 'no-store');
     if (setCookie) respHeaders.append('set-cookie', setCookie);
 
-    const noBody = method === 'HEAD' || upstreamRes.status === 204 || upstreamRes.status === 304;
+    const noBody =
+      method === 'HEAD' ||
+      upstreamRes.status === 204 ||
+      upstreamRes.status === 205 ||
+      upstreamRes.status === 304;
     if (noBody) {
       return new Response(null, { status: upstreamRes.status, headers: respHeaders });
     }

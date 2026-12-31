@@ -22,27 +22,45 @@ describe('config, CLI parsing & security guards', () => {
     assert.equal(sanitizeSlug('   ', 'fallback'), 'fallback');
   });
 
-  it('blocks cloud metadata including IPv4-mapped IPv6 and trailing dots', () => {
+  it('blocks cloud metadata IPv4/IPv6 embedded forms, link-local, trailing dots, and URL credentials', () => {
     assert.throws(() => validateUpstreamUrl('http://169.254.169.254/latest/meta-data/'), /metadata/i);
+    assert.throws(() => validateUpstreamUrl('http://100.100.100.200/latest/meta-data/'), /metadata/i);
     assert.throws(() => validateUpstreamUrl('http://[::ffff:169.254.169.254]/latest/meta-data/'), /metadata/i);
+    assert.throws(() => validateUpstreamUrl('http://[::ffff:100.100.100.200]/'), /metadata/i);
+    assert.throws(() => validateUpstreamUrl('http://[::a9fe:a9fe]/'), /metadata/i);
+    assert.throws(() => validateUpstreamUrl('http://[::169.254.169.254]/'), /metadata/i);
+    assert.throws(() => validateUpstreamUrl('http://[64:ff9b::169.254.169.254]/'), /metadata/i);
+    assert.throws(() => validateUpstreamUrl('http://[64:ff9b::a9fe:a9fe]/'), /metadata/i);
+    assert.throws(() => validateUpstreamUrl('http://[::ffff:0:169.254.169.254]/'), /metadata/i);
+    assert.throws(() => validateUpstreamUrl('http://[fe80::1]/'), /metadata/i);
+    assert.throws(() => validateUpstreamUrl('http://[fd00:ec2::254]/'), /metadata/i);
+    assert.throws(() => validateUpstreamUrl('http://[fd00:0ec2:0:0:0:0:0:0254]/'), /metadata/i);
     assert.throws(() => validateUpstreamUrl('http://metadata.google.internal./'), /metadata/i);
+    assert.throws(() => validateUpstreamUrl('http://user:pass@127.0.0.1:3000/'), /credentials/i);
+    assert.throws(() => validateUpstreamUrl('http://token@127.0.0.1:3000/'), /credentials/i);
     assert.throws(() => validateUpstreamUrl('file:///etc/passwd'), /protocol/i);
     assert.throws(() => validateUpstreamUrl('https://example.com', { allowRemote: false }), /Remote upstream disabled/i);
+    assert.throws(() => validateUpstreamUrl('http://127.evil.example', { allowRemote: false }), /Remote upstream disabled/i);
     assert.equal(validateUpstreamUrl('http://127.0.0.1:3000', { allowRemote: false }).hostname, '127.0.0.1');
+    assert.equal(validateUpstreamUrl('http://[::1]:3000', { allowRemote: false }).hostname, '[::1]');
   });
 
-  it('prevents lexical and symlink path traversal and detects dotfiles', () => {
+  it('prevents lexical, existing symlink, symlinked ancestor, and dangling symlink traversal and detects dotfiles', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-path-'));
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-outside-'));
     try {
       const secret = path.join(outside, 'secret.txt');
       fs.writeFileSync(secret, 'top-secret');
       fs.symlinkSync(secret, path.join(root, 'escape-link'));
+      fs.symlinkSync(outside, path.join(root, 'escape-dir'));
+      fs.symlinkSync(path.join(outside, 'does-not-exist.txt'), path.join(root, 'dangling-link'));
 
       assert.equal(assertPathInside(root, 'sub/file.txt'), path.join(root, 'sub/file.txt'));
       assert.throws(() => assertPathInside(root, '../secret.txt'), /escapes/i);
       assert.throws(() => assertPathInside(root, '/etc/passwd'), /escapes/i);
       assert.throws(() => assertPathInside(root, 'escape-link'), /Symlink escapes/i);
+      assert.throws(() => assertPathInside(root, 'escape-dir/new-file.txt'), /Symlink escapes/i);
+      assert.throws(() => assertPathInside(root, 'dangling-link'), /Symlink escapes/i);
       assert.equal(hasDotSegment('.env'), true);
       assert.equal(hasDotSegment('sub/.git/config'), true);
       assert.equal(hasDotSegment('assets/app.css'), false);
@@ -102,6 +120,51 @@ describe('config, CLI parsing & security guards', () => {
       assert.equal(reloaded.resolveVariantExact('email-draft', 'missing'), null);
       assert.equal(reloaded.remove('email-draft'), true);
       assert.equal(reloaded.getExactTarget('email-draft'), null);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces allowRemote on upsert, validates entry/headers, preserves webhook.eventType, and strips URL creds on redact', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-targets-hard-'));
+    try {
+      const localOnly = new TargetStore({ targetsPath: path.join(dir, 'targets.json'), allowRemote: false });
+      assert.throws(
+        () => localOnly.upsert('remote', { variants: [{ id: 'v1', label: 'Remote', url: 'https://example.com' }] }),
+        /Remote upstream disabled/i,
+      );
+      assert.doesNotThrow(() =>
+        localOnly.upsert('local', { variants: [{ id: 'v1', label: 'Local', url: 'http://127.0.0.1:4000' }] }),
+      );
+
+      assert.throws(
+        () => localOnly.upsert('bad-entry', { variants: [{ id: 'v1', label: 'Dir', dir, entry: '.env' }] }),
+        /Invalid entry path/i,
+      );
+      assert.throws(
+        () => localOnly.upsert('bad-entry2', { variants: [{ id: 'v1', label: 'Dir', dir, entry: '../secret.html' }] }),
+        /Invalid entry path/i,
+      );
+      assert.throws(
+        () => localOnly.upsert('bad-hdr', { variants: [{ id: 'v1', label: 'H', html: '<p>x</p>', headers: { 'Bad Header': '1' } }] }),
+        /Invalid header name/i,
+      );
+      assert.throws(
+        () => localOnly.upsert('bad-hdr2', { variants: [{ id: 'v1', label: 'H', html: '<p>x</p>', headers: { 'X-Test': 'a\r\nb' } }] }),
+        /Invalid header value/i,
+      );
+
+      const withEvt = localOnly.upsert('evt', {
+        webhook: { url: 'http://127.0.0.1:9999/hook', eventType: 'custom.review' },
+        variants: [{ id: 'v1', label: 'Ok', html: '<p>ok</p>' }],
+      }, { allowPrivileged: true });
+      assert.equal(withEvt.target.webhook.eventType, 'custom.review');
+
+      const redacted = redactTargetForApi({
+        title: 'Creds',
+        variants: [{ id: 'v1', label: 'U', kind: 'proxy', url: 'https://alice:s3cret@example.com/app' }],
+      });
+      assert.equal(redacted.variants[0].url, 'https://example.com/app');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

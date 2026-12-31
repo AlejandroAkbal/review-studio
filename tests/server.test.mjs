@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { VENDOR_FILES, createReviewStudioServer } from '../src/server/app.mjs';
 
 const TINY_PNG_B64 =
@@ -123,7 +124,65 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
       });
     assert.equal(await checkHost('100.evil.test'), 403);
     assert.equal(await checkHost('evil.example'), 403);
+    assert.equal(await checkHost('.ts.net'), 403);
+    // @hono/node-server rejects syntactically invalid Host with 400 over wire; Hono guard returns 403 directly
+    assert.ok([400, 403].includes(await checkHost('evil@localhost')));
+    assert.ok([400, 403].includes(await checkHost('localhost/x')));
+    assert.equal((await studio.app.request('http://localhost/health', { headers: { Host: 'evil@localhost' } })).status, 403);
+    assert.equal((await studio.app.request('http://localhost/health', { headers: { Host: 'localhost/x' } })).status, 403);
+    assert.equal((await studio.app.request('http://localhost/health', { headers: { Host: '.ts.net' } })).status, 403);
+    assert.equal((await studio.app.request('http://localhost/health', { headers: { Host: 'localhost:abc' } })).status, 403);
     assert.equal(await checkHost('100.64.0.1:19433'), 200);
+    assert.equal(await checkHost('[::1]:19433'), 200);
+    assert.equal(await checkHost('demo.tailnet.ts.net'), 200);
+    assert.equal(await checkHost('localhost:80'), 200);
+
+    // Case-insensitive Bearer auth & normalized default-port Origin (:80 / :443)
+    const bearerRes = await fetch(`${primaryUrl}/__review/api/targets`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `bearer ${studio.apiToken}`,
+      },
+      body: JSON.stringify({ slug: 'bearer-ok', variants: [{ id: 'v1', label: 'Ok', html: '<p>ok</p>' }] }),
+    });
+    assert.equal(bearerRes.status, 200);
+    await fetch(`${primaryUrl}/__review/api/targets/bearer-ok`, {
+      method: 'DELETE',
+      headers: { Authorization: `BEARER ${studio.apiToken}` },
+    });
+
+    const normOriginStatus = await new Promise((resolve, reject) => {
+      const u = new URL(primaryUrl);
+      const body = JSON.stringify({ slug: 'norm-origin', variants: [{ id: 'v1', label: 'Ok', html: '<p>ok</p>' }] });
+      const req = http.request(
+        {
+          host: u.hostname,
+          port: u.port,
+          method: 'POST',
+          path: '/__review/api/targets',
+          headers: {
+            Host: 'demo.tailnet.ts.net:443',
+            'X-Forwarded-Proto': 'https, http',
+            Origin: 'https://demo.tailnet.ts.net',
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(body),
+            'X-Review-Studio-Token': studio.apiToken,
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode));
+        },
+      );
+      req.on('error', reject);
+      req.end(body);
+    });
+    assert.equal(normOriginStatus, 200);
+    await fetch(`${primaryUrl}/__review/api/targets/norm-origin`, {
+      method: 'DELETE',
+      headers: { 'X-Review-Studio-Token': studio.apiToken },
+    });
 
     // Unauthenticated POST rejected (401)
     const unauth = await fetch(`${primaryUrl}/__review/api/targets`, {
@@ -188,18 +247,71 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
   });
 
   it('isolates previews on separate origin, enforces server shellOrigin, blocks //host & dotfiles, and rewrites relative redirects', async () => {
-    // Shell escapes </script> and points iframes to isolated preview & compare origins
+    // Shell escapes </script>, sets Control Plane security headers, and points iframes to isolated preview & compare origins
     const shellRes = await fetch(`${primaryUrl}/__review/p/demo-app`);
     assert.equal(shellRes.status, 200);
+    assert.equal(shellRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(shellRes.headers.get('cross-origin-resource-policy'), 'same-origin');
+    assert.equal(shellRes.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(shellRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(shellRes.headers.get('content-security-policy'), "frame-ancestors 'none'");
     const shellHtml = await shellRes.text();
     assert.ok(!shellHtml.includes('Demo </script> App'));
     assert.ok(shellHtml.includes(previewUrl));
     assert.ok(shellHtml.includes(compareUrl));
 
+    // /__review/assets rejects directory '.' and non-JS/CSS files like shell.html (never 500)
+    const dotAsset = await fetch(`${primaryUrl}/__review/assets/.`);
+    assert.ok(dotAsset.status === 403 || dotAsset.status === 404);
+    const htmlAsset = await fetch(`${primaryUrl}/__review/assets/shell.html`);
+    assert.equal(htmlAsset.status, 404);
+    const jsAsset = await fetch(`${primaryUrl}/__review/assets/shell.js`);
+    assert.equal(jsAsset.status, 200);
+
     // Preview server injects exact server-derived shellOrigin even if __rev_shell is forged
+    // and sets HttpOnly (+ Secure over HTTPS) cookie with resolved slug:variant
     const proxyRes = await fetch(`${previewUrl}/hello?__rev_target=demo-app:local&__rev_shell=https://evil.test`);
     assert.equal(proxyRes.status, 200);
     assert.equal(proxyRes.headers.get('x-frame-options'), null);
+    const setCookie = proxyRes.headers.get('set-cookie') || '';
+    assert.ok(setCookie.includes('HttpOnly'));
+    assert.ok(setCookie.includes('rs_rev_primary=demo-app%3Alocal'));
+    assert.ok(!setCookie.includes('Secure'));
+
+    const httpsProxyRes = await fetch(`${previewUrl}/hello?__rev_target=demo-app:local`, {
+      headers: { 'X-Forwarded-Proto': 'https, http' },
+    });
+    assert.equal(httpsProxyRes.status, 200);
+    assert.ok((httpsProxyRes.headers.get('set-cookie') || '').includes('Secure'));
+
+    // X-Forwarded-Proto uses only the first hop (http, https -> http)
+    const mixedProtoRes = await fetch(`${previewUrl}/hello?__rev_target=demo-app:local`, {
+      headers: { 'X-Forwarded-Proto': 'http, https' },
+    });
+    assert.ok(!(mixedProtoRes.headers.get('set-cookie') || '').includes('Secure'));
+
+    // Encoded /__review/render/:slug/:variantId/* serves sibling assets for HTML files
+    const htmlDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-sib-'));
+    try {
+      fs.writeFileSync(path.join(htmlDir, 'page.html'), '<!doctype html><html><body><link rel="stylesheet" href="app.css"></body></html>');
+      fs.writeFileSync(path.join(htmlDir, 'app.css'), 'body { color: green; }');
+      await fetch(`${primaryUrl}/__review/api/targets`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Review-Studio-Token': studio.apiToken,
+        },
+        body: JSON.stringify({
+          slug: 'file.v1',
+          variants: [{ id: 'v1.0', label: 'File', file: path.join(htmlDir, 'page.html') }],
+        }),
+      });
+      const sibRes = await fetch(`${previewUrl}/__review/render/file%2Ev1/v1%2E0/app.css`);
+      assert.equal(sibRes.status, 200);
+      assert.ok((await sibRes.text()).includes('color: green'));
+    } finally {
+      fs.rmSync(htmlDir, { recursive: true, force: true });
+    }
     const proxyHtml = await proxyRes.text();
     assert.ok(proxyHtml.includes('Upstream /hello'));
     assert.ok(proxyHtml.includes(`"shellOrigin":"${primaryUrl}"`));
@@ -291,13 +403,25 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
       .digest('hex')}`;
     assert.equal(del.headers['x-openbot-signature'], expectedSig);
 
-    // Suffix byte-range audio streaming (last 4 bytes of "RIFF0000WAVEfmt ")
+    // Suffix byte-range audio streaming (last 4 bytes of "RIFF0000WAVEfmt ") + artifact CSP
     const suffixRes = await fetch(`${primaryUrl}/__review/api/reviews/${encodeURIComponent(out.dirName)}/files/audio.wav`, {
       headers: { Range: 'bytes=-4' },
     });
     assert.equal(suffixRes.status, 206);
     assert.equal(await suffixRes.text(), 'fmt ');
     assert.equal(suffixRes.headers.get('content-type'), 'audio/wav');
+    assert.ok((suffixRes.headers.get('content-security-policy') || '').includes("default-src 'none'"));
+
+    // HTML/SVG review artifacts force Content-Disposition: attachment + sandbox CSP
+    fs.writeFileSync(path.join(out.dir, 'poc.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+    const svgArtifact = await fetch(`${primaryUrl}/__review/api/reviews/${encodeURIComponent(out.dirName)}/files/poc.svg`);
+    assert.equal(svgArtifact.status, 200);
+    assert.ok((svgArtifact.headers.get('content-disposition') || '').startsWith('attachment;'));
+    assert.ok((svgArtifact.headers.get('content-security-policy') || '').includes('sandbox'));
+
+    // Token file is created with 0600 permissions
+    const tokenStat = fs.statSync(path.join(tmpDir, '.review-studio-token'));
+    assert.equal(tokenStat.mode & 0o777, 0o600);
 
     // Status update via PATCH updates summary.md too
     const patchRes = await fetch(`${primaryUrl}/__review/api/reviews/${encodeURIComponent(out.dirName)}`, {
@@ -327,5 +451,77 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
 
     sseController.abort();
     await ssePromise;
+  });
+
+  it('shell.js blocks //host iframe escape in route/buildFrameUrl and non-PNG capture URLs', async () => {
+    const jsRes = await fetch(`${primaryUrl}/__review/assets/shell.js`);
+    assert.equal(jsRes.status, 200);
+    const src = await jsRes.text();
+
+    // Extract and run the real helper functions from shell.js in a clean VM context
+    const fnBlock = [
+      src.match(/function sanitizeRoutePath[\s\S]*?\n\}/)?.[0],
+      src.match(/function buildFrameUrl[\s\S]*?\n\}/)?.[0],
+      src.match(/function drawSnapToCanvas[\s\S]*?\n\}/)?.[0],
+    ].join('\n');
+    assert.ok(fnBlock.includes('sanitizeRoutePath') && fnBlock.includes('buildFrameUrl') && fnBlock.includes('drawSnapToCanvas'));
+
+    let imageLoaded = false;
+    class FakeImage {
+      set src(val) {
+        imageLoaded = true;
+        this._src = val;
+        if (this.onload) this.onload();
+      }
+      get src() {
+        return this._src;
+      }
+    }
+    const sandbox = {
+      URL,
+      Image: FakeImage,
+      BOOT: { slug: 'demo-app', previewOrigin: 'http://127.0.0.1:19434', compareOrigin: 'http://127.0.0.1:19436' },
+      slotOrigin: (slot) => (slot === 'compare' ? 'http://127.0.0.1:19436' : 'http://127.0.0.1:19434'),
+    };
+    vm.runInNewContext(`${fnBlock}; this.exports = { sanitizeRoutePath, buildFrameUrl, drawSnapToCanvas };`, sandbox);
+    const { sanitizeRoutePath, buildFrameUrl, drawSnapToCanvas } = sandbox.exports;
+
+    assert.equal(sanitizeRoutePath('//evil.com/phish'), '/');
+    assert.equal(sanitizeRoutePath('//127.0.0.1:19433/__review'), '/');
+    assert.equal(sanitizeRoutePath('/\\evil.com'), '/');
+    assert.equal(sanitizeRoutePath('/__review/api/targets'), '/');
+    assert.equal(sanitizeRoutePath('/pricing?plan=pro#top'), '/pricing?plan=pro#top');
+
+    const safeUrl1 = buildFrameUrl({ id: 'local', kind: 'proxy' }, 'primary', '//evil.com/steal');
+    assert.equal(new URL(safeUrl1).origin, 'http://127.0.0.1:19434');
+    assert.equal(new URL(safeUrl1).pathname, '/');
+
+    const safeUrl2 = buildFrameUrl({ id: 'local', kind: 'proxy' }, 'primary', '//127.0.0.1:19433/__review');
+    assert.equal(new URL(safeUrl2).origin, 'http://127.0.0.1:19434');
+    assert.equal(new URL(safeUrl2).pathname, '/');
+
+    // Non-PNG data URLs and http URLs must never instantiate/load an Image in drawSnapToCanvas
+    imageLoaded = false;
+    await drawSnapToCanvas({ drawImage() {} }, { pngDataUrl: 'http://127.0.0.1:19433/__review/api/targets' }, 0, 0, 100, 100);
+    assert.equal(imageLoaded, false);
+    await drawSnapToCanvas({ drawImage() {} }, { pngDataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' }, 0, 0, 100, 100);
+    assert.equal(imageLoaded, false);
+
+    await drawSnapToCanvas({ drawImage() {} }, { pngDataUrl: `data:image/png;base64,${TINY_PNG_B64}` }, 0, 0, 100, 100);
+    assert.equal(imageLoaded, true);
+  });
+
+  it('respects REVIEW_WEBHOOK_FORMAT env var when server webhookFormat option is omitted', async () => {
+    const prev = process.env.REVIEW_WEBHOOK_FORMAT;
+    process.env.REVIEW_WEBHOOK_FORMAT = 'openbot';
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-env-fmt-'));
+    try {
+      const s = createReviewStudioServer({ dataDir: dir });
+      assert.equal(s.hooks.webhookFormat, 'openbot');
+    } finally {
+      if (prev === undefined) delete process.env.REVIEW_WEBHOOK_FORMAT;
+      else process.env.REVIEW_WEBHOOK_FORMAT = prev;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -102,7 +102,7 @@ const viewports = Array.isArray(BOOT.viewports) && BOOT.viewports.length
 let activeVariantId = BOOT.variants[0]?.id || 'preview';
 let compareVariantId = getBaselineVariant()?.id || BOOT.variants[0]?.id || 'preview';
 let compareOn = false;
-const initialRoute = BOOT.variants[0]?.initialPath || '/';
+const initialRoute = sanitizeRoutePath(BOOT.variants[0]?.initialPath || '/');
 let lastCompareRoute = initialRoute;
 let viewportWidth = viewports[0]?.width ?? 393;
 let currentRoute = initialRoute;
@@ -188,8 +188,25 @@ function slotOrigin(slot) {
   return BOOT.previewOrigin || window.location.origin;
 }
 
+function sanitizeRoutePath(rawPath) {
+  const raw = typeof rawPath === 'string' ? rawPath.trim() : '';
+  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || /^\/\\/.test(raw)) {
+    return '/';
+  }
+  try {
+    const sentinel = 'http://review-studio.invalid';
+    const parsed = new URL(raw, sentinel);
+    if (parsed.origin !== sentinel) return '/';
+    const clean = parsed.pathname + parsed.search + parsed.hash;
+    if (clean === '/__review' || clean.startsWith('/__review/')) return '/';
+    return clean;
+  } catch {
+    return '/';
+  }
+}
+
 function buildFrameUrl(variant, slot, routePath = '/') {
-  const cleanRoute = routePath.startsWith('/') ? routePath : '/';
+  const cleanRoute = sanitizeRoutePath(routePath);
   const baseOrigin = slotOrigin(slot);
   if (variant.kind === 'file' || variant.kind === 'html' || variant.kind === 'markdown') {
     const suffix = variant.kind === 'file' ? '/' : '';
@@ -197,7 +214,13 @@ function buildFrameUrl(variant, slot, routePath = '/') {
     u.searchParams.set('slot', slot);
     return u.toString();
   }
-  const u = new URL(cleanRoute, baseOrigin);
+  const expectedOrigin = new URL(baseOrigin).origin;
+  const u = new URL(cleanRoute, expectedOrigin);
+  if (u.origin !== expectedOrigin) {
+    const fallback = new URL('/', expectedOrigin);
+    fallback.searchParams.set('__rev_target', `${BOOT.slug}:${variant.id}`);
+    return fallback.toString();
+  }
   u.searchParams.set('__rev_target', `${BOOT.slug}:${variant.id}`);
   return u.toString();
 }
@@ -459,7 +482,7 @@ function initHeader() {
     pageSelectEl.hidden = false;
     routeDisplayEl.hidden = true;
     pageSelectEl.addEventListener('change', async () => {
-      const nextPath = pageSelectEl.value || '/';
+      const nextPath = sanitizeRoutePath(pageSelectEl.value || '/');
       if (recording && strokes.length) await captureAnnotatedSnapshot();
       updateRouteDisplay(nextPath);
       recordRouteInHistory(nextPath);
@@ -542,7 +565,7 @@ window.addEventListener('message', (ev) => {
   const trustedSlot = fromCompare ? 'compare' : 'primary';
 
   if (msg.type === 'ob-review-route') {
-    const clean = (msg.path || '/').startsWith('/__review/') ? '/' : (msg.path || '/');
+    const clean = sanitizeRoutePath(msg.path);
     const slot = trustedSlot;
     frameReady[slot] = true;
 
@@ -763,6 +786,10 @@ async function requestIframeScreenshot(slot = 'primary') {
 
 function drawSnapToCanvas(cctx, snap, dx, dy, outW, outH) {
   return new Promise((resolve) => {
+    if (!snap || typeof snap.pngDataUrl !== 'string' || !snap.pngDataUrl.startsWith('data:image/png;base64,')) {
+      resolve();
+      return;
+    }
     const img = new Image();
     img.onload = () => {
       const natW = img.naturalWidth || img.width || outW;

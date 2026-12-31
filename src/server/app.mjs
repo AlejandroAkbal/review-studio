@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
-import { TargetStore, safeJsonForScript } from '../core/config.mjs';
+import { TargetStore, safeJsonForScript, writeAtomicFile } from '../core/config.mjs';
 import { ReviewStore } from '../core/review-store.mjs';
 import { HookRunner } from '../core/hooks.mjs';
 import { mimeForPath, renderVariantResponse } from '../core/renderer.mjs';
@@ -47,6 +47,8 @@ export const VENDOR_FILES = {
 };
 
 const MAX_BODY_BYTES = 50 * 1024 * 1024;
+const STATIC_ASSET_EXTS = new Set(['.js', '.mjs', '.css']);
+const TAILSCALE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.ts\.net$/;
 
 function parseCookies(cookieHeader) {
   const out = {};
@@ -67,14 +69,58 @@ function parseCookies(cookieHeader) {
   return out;
 }
 
-function parseHostname(hostHeader, fallbackHost) {
-  if (!hostHeader) return fallbackHost;
-  try {
-    const u = new URL(`http://${hostHeader}`);
-    return u.hostname; // preserves [::1] safely for URL construction via u.hostname
-  } catch {
-    return fallbackHost;
+function parseValidHostHeader(hostHeader) {
+  if (typeof hostHeader !== 'string') return null;
+  const raw = hostHeader.trim();
+  if (!raw || /[\s@/\\?#\0]/.test(raw)) return null;
+
+  let rest = '';
+  if (raw.startsWith('[')) {
+    const closeIdx = raw.indexOf(']');
+    if (closeIdx === -1) return null;
+    rest = raw.slice(closeIdx + 1);
+  } else {
+    const colonIdx = raw.indexOf(':');
+    if (colonIdx !== -1) rest = raw.slice(colonIdx);
   }
+
+  let port = '';
+  if (rest) {
+    if (!/^:\d{1,5}$/.test(rest)) return null;
+    const portNum = Number(rest.slice(1));
+    if (portNum < 1 || portNum > 65535) return null;
+    port = String(portNum);
+  }
+
+  let u;
+  try {
+    u = new URL(`http://${raw}`);
+  } catch {
+    return null;
+  }
+  if (u.username || u.password || u.pathname !== '/' || u.search || u.hash) return null;
+  const hostname = u.hostname.toLowerCase();
+  const bareHostname = hostname.replace(/^\[|\]$/g, '');
+  if (!bareHostname || bareHostname.startsWith('.') || bareHostname.endsWith('.')) return null;
+
+  return { hostname, bareHostname, port };
+}
+
+function normalizeOrigin(rawOrigin) {
+  if (!rawOrigin) return '';
+  try {
+    const u = new URL(rawOrigin);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    return u.origin;
+  } catch {
+    return '';
+  }
+}
+
+function isForwardedHttps(c) {
+  const raw = c.req.header('x-forwarded-proto') || '';
+  const firstHop = raw.split(',')[0].trim().toLowerCase();
+  return firstHop === 'https';
 }
 
 function formatHostWithPort(hostname, portNum) {
@@ -98,9 +144,8 @@ function ensureApiToken(dataDir, explicitToken = '') {
     const existing = fs.readFileSync(tokenPath, 'utf8').trim();
     if (existing.length >= 32) return existing;
   }
-  fs.mkdirSync(dataDir, { recursive: true });
   const token = crypto.randomBytes(32).toString('hex');
-  fs.writeFileSync(tokenPath, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
+  writeAtomicFile(tokenPath, `${token}\n`, { mode: 0o600 });
   return token;
 }
 
@@ -181,11 +226,18 @@ function serveFileWithRange(c, filePath) {
   const stat = fs.statSync(filePath);
   const total = stat.size;
   const mime = mimeForPath(filePath);
+  const artifactHeaders = {
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; sandbox",
+  };
+  if (mime.startsWith('text/html') || mime === 'image/svg+xml') {
+    const safeName = path.basename(filePath).replace(/["\\\r\n]/g, '_');
+    artifactHeaders['Content-Disposition'] = `attachment; filename="${safeName}"`;
+  }
   const parsedRange = parseByteRange(c.req.header('range'), total);
 
   if (parsedRange) {
     if (parsedRange.invalid) {
-      return c.body(null, 416, { 'Content-Range': `bytes */${total}` });
+      return c.body(null, 416, { 'Content-Range': `bytes */${total}`, ...artifactHeaders });
     }
     const { start, end } = parsedRange;
     const len = end - start + 1;
@@ -204,6 +256,7 @@ function serveFileWithRange(c, filePath) {
         'Content-Range': `bytes ${start}-${end}/${total}`,
         'Accept-Ranges': 'bytes',
         'Cache-Control': 'no-store',
+        ...artifactHeaders,
       },
     });
   }
@@ -215,6 +268,7 @@ function serveFileWithRange(c, filePath) {
       'Content-Length': String(total),
       'Accept-Ranges': 'bytes',
       'Cache-Control': 'no-store',
+      ...artifactHeaders,
     },
   });
 }
@@ -261,11 +315,12 @@ export function createReviewStudioServer(options = {}) {
 
   function isAllowedHostHeader(hostHeader) {
     if (!hostHeader) return true;
-    const hostname = parseHostname(hostHeader, '').toLowerCase().replace(/^\[|\]$/g, '');
-    if (!hostname) return false;
+    const parsed = parseValidHostHeader(hostHeader);
+    if (!parsed) return false;
+    const hostname = parsed.bareHostname;
     if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1') return true;
     if (hostname === host.toLowerCase().replace(/^\[|\]$/g, '')) return true;
-    if (hostname.endsWith('.ts.net') || isTailscaleCgnatIp(hostname)) return true;
+    if (TAILSCALE_HOST_RE.test(hostname) || isTailscaleCgnatIp(hostname)) return true;
     if (extraAllowedHosts.has(hostname)) return true;
     return false;
   }
@@ -300,40 +355,46 @@ export function createReviewStudioServer(options = {}) {
       webhookUrl: options.webhookUrl || '',
       webhookSecretPath: options.webhookSecretPath || '',
       webhookSecret: options.webhookSecret || '',
-      webhookFormat: options.webhookFormat || 'generic',
+      webhookFormat: options.webhookFormat || '',
       onReviewCmd: options.onReviewCmd || '',
       transcribeCmd: options.transcribeCmd || '',
       plugins: options.plugins || [],
     });
 
   function expectedStudioOrigin(c) {
-    if (explicitShellOrigin) return explicitShellOrigin.replace(/\/$/, '');
-    const proto = (c.req.header('x-forwarded-proto') || '').includes('https') ? 'https' : 'http';
-    const reqHost = c.req.header('host') || formatHostWithPort(host, port);
-    return `${proto}://${reqHost}`;
+    if (explicitShellOrigin) return normalizeOrigin(explicitShellOrigin) || explicitShellOrigin.replace(/\/$/, '');
+    const proto = isForwardedHttps(c) ? 'https' : 'http';
+    const parsedHost = parseValidHostHeader(c.req.header('host') || '');
+    const reqHost = parsedHost
+      ? (parsedHost.port ? `${parsedHost.hostname}:${parsedHost.port}` : parsedHost.hostname)
+      : formatHostWithPort(host, port);
+    return normalizeOrigin(`${proto}://${reqHost}`);
   }
 
   function deriveShellOriginForPreview(c) {
-    if (explicitShellOrigin) return explicitShellOrigin.replace(/\/$/, '');
-    const isHttps = (c.req.header('x-forwarded-proto') || '').includes('https');
-    const hostname = parseHostname(c.req.header('host'), host);
+    if (explicitShellOrigin) return normalizeOrigin(explicitShellOrigin) || explicitShellOrigin.replace(/\/$/, '');
+    const isHttps = isForwardedHttps(c);
+    const parsedHost = parseValidHostHeader(c.req.header('host') || '');
+    const hostname = parsedHost ? parsedHost.hostname : host;
     return isHttps
-      ? `https://${hostname}`
-      : `http://${formatHostWithPort(hostname, port)}`;
+      ? normalizeOrigin(`https://${hostname}`)
+      : normalizeOrigin(`http://${formatHostWithPort(hostname, port)}`);
   }
 
   function hasValidApiToken(c) {
     const hdr = c.req.header('x-review-studio-token') || '';
     if (constantTimeEq(hdr, apiToken)) return true;
     const auth = c.req.header('authorization') || '';
-    if (auth.startsWith('Bearer ') && constantTimeEq(auth.slice(7).trim(), apiToken)) return true;
+    const match = auth.match(/^bearer\s+(.+)$/i);
+    if (match && constantTimeEq(match[1].trim(), apiToken)) return true;
     return false;
   }
 
   function verifyOriginMatchesStudio(c) {
     const origin = c.req.header('origin');
     if (!origin) return true;
-    return origin === expectedStudioOrigin(c);
+    const normalized = normalizeOrigin(origin);
+    return Boolean(normalized) && normalized === expectedStudioOrigin(c);
   }
 
   function requireAdminAuth(c) {
@@ -414,9 +475,8 @@ export function createReviewStudioServer(options = {}) {
     });
     pApp.get('/__review/render/:slug/:variantId/', (c) => handleDirectRender(c, ''));
     pApp.get('/__review/render/:slug/:variantId/*', (c) => {
-      const prefix = `/__review/render/${c.req.param('slug')}/${c.req.param('variantId')}/`;
-      const pathname = new URL(c.req.url).pathname;
-      const subPath = pathname.startsWith(prefix) ? pathname.slice(prefix.length) : '';
+      const segments = new URL(c.req.url).pathname.split('/');
+      const subPath = segments.slice(5).join('/');
       return handleDirectRender(c, subPath);
     });
     pApp.get('/__review/static/:slug/:variantId', (c) => handleDirectRender(c, ''));
@@ -427,13 +487,12 @@ export function createReviewStudioServer(options = {}) {
 
       let slug = null;
       let variantId = null;
-      let setCookie = null;
+      const hadQueryTarget = Boolean(qTarget && qTarget.includes(':'));
 
-      if (qTarget && qTarget.includes(':')) {
+      if (hadQueryTarget) {
         const idx = qTarget.indexOf(':');
         slug = qTarget.slice(0, idx);
         variantId = qTarget.slice(idx + 1);
-        setCookie = `${cookieName}=${encodeURIComponent(`${slug}:${variantId}`)}; Path=/; SameSite=Lax`;
       } else {
         const cookies = parseCookies(c.req.header('cookie'));
         const saved = cookies[cookieName];
@@ -446,6 +505,11 @@ export function createReviewStudioServer(options = {}) {
 
       const resolved = store.resolveVariant(slug, variantId);
       if (!resolved) return c.text('No review target configured', 404);
+
+      const secureAttr = isForwardedHttps(c) ? '; Secure' : '';
+      const setCookie = hadQueryTarget
+        ? `${cookieName}=${encodeURIComponent(`${resolved.slug}:${resolved.variant.id}`)}; Path=/; HttpOnly; SameSite=Lax${secureAttr}`
+        : null;
 
       return renderVariantResponse({
         c,
@@ -465,6 +529,20 @@ export function createReviewStudioServer(options = {}) {
   // Primary Control Plane App (Shell + Hub + Authenticated API ONLY — zero untrusted preview HTML!)
   const app = new Hono();
   applyHostGuard(app);
+  app.use('*', async (c, next) => {
+    await next();
+    if (!c.res) return;
+    c.res.headers.set('X-Content-Type-Options', 'nosniff');
+    c.res.headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+    c.res.headers.set('Referrer-Policy', 'no-referrer');
+    const ct = (c.res.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html')) {
+      c.res.headers.set('X-Frame-Options', 'DENY');
+      if (!c.res.headers.has('Content-Security-Policy')) {
+        c.res.headers.set('Content-Security-Policy', "frame-ancestors 'none'");
+      }
+    }
+  });
   attachVendorRoutes(app);
 
   app.get('/health', (c) => {
@@ -479,10 +557,16 @@ export function createReviewStudioServer(options = {}) {
   });
 
   app.get('/__review/assets/:file', (c) => {
-    const name = path.basename(c.req.param('file'));
-    if (name !== c.req.param('file')) return c.text('Forbidden', 403);
+    const rawName = c.req.param('file');
+    const name = path.basename(rawName);
+    if (!name || name !== rawName || name.startsWith('.') || name.includes('\0')) {
+      return c.text('Forbidden', 403);
+    }
+    if (!STATIC_ASSET_EXTS.has(path.extname(name).toLowerCase())) {
+      return c.text('Not found', 404);
+    }
     const filePath = path.join(CLIENT_DIR, name);
-    if (!fs.existsSync(filePath)) return c.text('Not found', 404);
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return c.text('Not found', 404);
     return c.body(fs.readFileSync(filePath, 'utf8'), 200, {
       'Content-Type': mimeForPath(filePath),
       'Cache-Control': 'no-store',
@@ -723,8 +807,9 @@ export function createReviewStudioServer(options = {}) {
     const target = slug ? cfg.targets[slug] : null;
     if (!target) return c.redirect('/__review', 302);
 
-    const isHttps = (c.req.header('x-forwarded-proto') || '').includes('https');
-    const hostname = parseHostname(c.req.header('host'), host);
+    const isHttps = isForwardedHttps(c);
+    const parsedHost = parseValidHostHeader(c.req.header('host') || '');
+    const hostname = parsedHost ? parsedHost.hostname : host;
     const previewOrigin = isHttps
       ? `https://${formatHostWithPort(hostname, previewHttpsPort)}`
       : `http://${formatHostWithPort(hostname, previewPort)}`;

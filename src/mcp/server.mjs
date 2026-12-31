@@ -22,7 +22,7 @@ const VariantSchema = z.object({
   markdown: z.string().optional().describe('Inline Markdown text to review cleanly'),
   entry: z.string().optional().describe('Optional entry HTML filename for dir variants'),
   baseline: z.boolean().optional().describe('Set true to use as the left-hand side-by-side baseline'),
-  headers: z.record(z.string()).optional().describe('Optional extra HTTP headers for proxy requests'),
+  headers: z.record(z.string(), z.string()).optional().describe('Optional extra HTTP headers for proxy requests'),
   theme: z.string().optional().describe('Optional data-theme attribute injected into <html>'),
   injectCss: z.string().optional().describe('Optional CSS injected into the reviewed document'),
   injectJs: z.string().optional().describe('Optional JS injected into the reviewed document'),
@@ -66,8 +66,20 @@ export function createReviewStudioMcpServer({
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: AbortSignal.timeout(2500),
       });
-      if (!res.ok) return null;
-      return await res.json();
+      const text = await res.text();
+      let parsed = null;
+      try {
+        parsed = text ? JSON.parse(text) : null;
+      } catch (_) {}
+      if (res.ok) return parsed;
+      if (res.status >= 400 && res.status < 500) {
+        return {
+          ok: false,
+          httpStatus: res.status,
+          error: parsed?.error || text.slice(0, 200) || `HTTP ${res.status}`,
+        };
+      }
+      return null;
     } catch {
       return null;
     }
@@ -138,7 +150,7 @@ export function createReviewStudioMcpServer({
       checklist: z.array(z.string()).optional().describe('Optional checklist items for the reviewer to pass or flag'),
       injectCss: z.string().optional(),
       injectJs: z.string().optional(),
-      meta: z.record(z.unknown()).optional().describe('Arbitrary metadata passed through to webhooks and timeline.json'),
+      meta: z.record(z.string(), z.unknown()).optional().describe('Arbitrary metadata passed through to webhooks and timeline.json'),
       setDefault: z.boolean().optional().describe('Set this target as the default root redirect'),
     },
     async (args) => {
@@ -150,15 +162,28 @@ export function createReviewStudioMcpServer({
           syncedLive: true,
         });
       }
-      const result = targets.upsert(args.slug, args, { setDefault: Boolean(args.setDefault) });
-      return jsonText({
-        ok: true,
-        slug: result.slug,
-        isDefault: result.isDefault,
-        reviewUrl: `${baseUrl}/__review/p/${encodeURIComponent(result.slug)}`,
-        target: targets.listRedacted().targets[result.slug],
-        syncedLive: false,
-      });
+      if (viaApi && viaApi.ok === false) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `Live server rejected upsert (HTTP ${viaApi.httpStatus}): ${viaApi.error}` }],
+        };
+      }
+      try {
+        const result = targets.upsert(args.slug, args, { setDefault: Boolean(args.setDefault) });
+        return jsonText({
+          ok: true,
+          slug: result.slug,
+          isDefault: result.isDefault,
+          reviewUrl: `${baseUrl}/__review/p/${encodeURIComponent(result.slug)}`,
+          target: targets.listRedacted().targets[result.slug],
+          syncedLive: false,
+        });
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: err?.message || 'Failed to upsert target' }],
+        };
+      }
     },
   );
 
@@ -171,6 +196,12 @@ export function createReviewStudioMcpServer({
     async ({ slug }) => {
       const viaApi = await tryServerApi('DELETE', `/__review/api/targets/${encodeURIComponent(slug)}`);
       if (viaApi?.ok) return jsonText({ ...viaApi, syncedLive: true });
+      if (viaApi && viaApi.ok === false) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `Live server rejected remove (HTTP ${viaApi.httpStatus}): ${viaApi.error}` }],
+        };
+      }
       const removed = targets.remove(slug);
       return jsonText({ ok: removed, slug, syncedLive: false });
     },
@@ -266,11 +297,21 @@ export function createReviewStudioMcpServer({
       const payload = { status, note: note || '', resolvedBy: resolvedBy || 'agent' };
       const viaApi = await tryServerApi('PATCH', `/__review/api/reviews/${encodeURIComponent(reviewId)}`, payload);
       if (viaApi?.ok) return jsonText({ ok: true, reviewId, ...viaApi.status, syncedLive: true });
-      const updated = reviews.updateStatus(reviewId, payload);
-      if (!updated) {
-        return { isError: true, content: [{ type: 'text', text: `Review not found: ${reviewId}` }] };
+      if (viaApi && viaApi.ok === false) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `Live server rejected status update (HTTP ${viaApi.httpStatus}): ${viaApi.error}` }],
+        };
       }
-      return jsonText({ ok: true, reviewId, ...updated, syncedLive: false });
+      try {
+        const updated = reviews.updateStatus(reviewId, payload);
+        if (!updated) {
+          return { isError: true, content: [{ type: 'text', text: `Review not found: ${reviewId}` }] };
+        }
+        return jsonText({ ok: true, reviewId, ...updated, syncedLive: false });
+      } catch (err) {
+        return { isError: true, content: [{ type: 'text', text: err?.message || 'Failed to update review status' }] };
+      }
     },
   );
 
