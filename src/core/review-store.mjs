@@ -1,15 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { assertPathInside, sanitizeSlug } from './config.mjs';
+import { assertPathInside, sanitizeSlug, writeAtomicFile } from './config.mjs';
 
 const ALLOWED_AUDIO_EXT = new Set(['wav', 'm4a', 'ogg', 'webm', 'mp3']);
 const ALLOWED_STATUS = new Set(['open', 'in_progress', 'resolved']);
+const REVIEW_ID_RE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-[0-9a-f]{6}$/;
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MAX_EVENTS = 5000;
+const MAX_DRAWINGS = 100;
+const MAX_CHECKLIST = 100;
 
-function writeAtomic(filePath, content) {
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, content, 'utf8');
-  fs.renameSync(tmp, filePath);
+function safeNonNeg(val, fallback = 0) {
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
 export function formatClock(sec) {
@@ -145,19 +149,41 @@ export class ReviewStore {
 
   _resolveReviewDir(reviewId) {
     const clean = String(reviewId || '').trim();
-    if (!clean || clean === '.' || clean === '..' || clean.includes('/') || clean.includes('\\') || clean.includes('..')) {
+    if (
+      !clean ||
+      clean === '.' ||
+      clean === '..' ||
+      clean.startsWith('.') ||
+      clean.includes('\0') ||
+      clean.includes('/') ||
+      clean.includes('\\') ||
+      clean.includes('..')
+    ) {
       return null;
     }
-    const exact = assertPathInside(this.reviewsDir, clean);
+    if (!fs.existsSync(this.reviewsDir)) return null;
+    let exact;
+    try {
+      exact = assertPathInside(this.reviewsDir, clean);
+    } catch {
+      return null;
+    }
     if (exact !== this.reviewsDir && fs.existsSync(exact) && fs.statSync(exact).isDirectory()) {
       return { dirName: clean, dirPath: exact };
     }
-    // Only match exact review ID (timestamp-hex, >= 20 chars) followed by -<slug>
-    if (clean.length < 20) return null;
+    // Only match exact 26-char review ID (timestamp-hex) followed by -<slug>
+    if (!REVIEW_ID_RE.test(clean)) return null;
     const entries = fs.readdirSync(this.reviewsDir, { withFileTypes: true });
     const match = entries.find((d) => d.isDirectory() && d.name.startsWith(`${clean}-`));
     if (!match) return null;
-    return { dirName: match.name, dirPath: assertPathInside(this.reviewsDir, match.name) };
+    let dirPath;
+    try {
+      dirPath = assertPathInside(this.reviewsDir, match.name);
+    } catch {
+      return null;
+    }
+    if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) return null;
+    return { dirName: match.name, dirPath };
   }
 
   _readStatus(dirPath) {
@@ -177,87 +203,108 @@ export class ReviewStore {
 
     const slug = sanitizeSlug(data.previewSlug || 'preview');
     const events = Array.isArray(data.events)
-      ? data.events.filter((e) => e && typeof e === 'object' && !Array.isArray(e))
+      ? data.events.filter((e) => e && typeof e === 'object' && !Array.isArray(e)).slice(0, MAX_EVENTS)
       : [];
+
+    const validatedDrawings = [];
+    if (Array.isArray(data.drawings)) {
+      for (const dr of data.drawings.slice(0, MAX_DRAWINGS)) {
+        if (!dr || typeof dr.pngBase64 !== 'string' || !dr.pngBase64.trim()) continue;
+        const b64 = dr.pngBase64.replace(/^data:image\/png;base64,/, '');
+        const buf = Buffer.from(b64, 'base64');
+        if (buf.length < PNG_MAGIC.length || !buf.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)) {
+          throw new Error('Invalid drawing payload: expected PNG image');
+        }
+        validatedDrawings.push({ dr, buf });
+      }
+    }
 
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const id = `${stamp}-${crypto.randomBytes(3).toString('hex')}`;
     const dirName = `${id}-${slug}`;
     const outDir = assertPathInside(this.reviewsDir, dirName);
-    fs.mkdirSync(outDir, { recursive: true });
+    const stageDir = path.join(this.reviewsDir, `.tmp-${dirName}-${crypto.randomBytes(4).toString('hex')}`);
 
     let audioName = null;
-    if (typeof data.audioBase64 === 'string' && data.audioBase64.length > 0) {
-      const ext = ALLOWED_AUDIO_EXT.has(data.audioExt) ? data.audioExt : 'wav';
-      audioName = `audio.${ext}`;
-      fs.writeFileSync(path.join(outDir, audioName), Buffer.from(data.audioBase64, 'base64'));
-    }
-
     const savedDrawings = [];
-    if (Array.isArray(data.drawings)) {
-      data.drawings.forEach((dr, i) => {
-        if (!dr || typeof dr.pngBase64 !== 'string') return;
-        const b64 = dr.pngBase64.replace(/^data:image\/png;base64,/, '');
+    let meta;
+    try {
+      fs.mkdirSync(stageDir, { recursive: true });
+
+      if (typeof data.audioBase64 === 'string' && data.audioBase64.length > 0) {
+        const ext = ALLOWED_AUDIO_EXT.has(data.audioExt) ? data.audioExt : 'wav';
+        audioName = `audio.${ext}`;
+        fs.writeFileSync(path.join(stageDir, audioName), Buffer.from(data.audioBase64, 'base64'));
+      }
+
+      validatedDrawings.forEach(({ dr, buf }, i) => {
         const fname = `drawing-${String(i + 1).padStart(2, '0')}.png`;
-        fs.writeFileSync(path.join(outDir, fname), Buffer.from(b64, 'base64'));
+        fs.writeFileSync(path.join(stageDir, fname), buf);
         const entry = {
           file: fname,
-          t: Number(dr.t) || 0,
+          t: safeNonNeg(dr.t, 0),
           variant: String(dr.variant || ''),
           route: String(dr.route || ''),
-          width: Number(dr.width) || 0,
-          scrollY: Number(dr.scrollY) || 0,
+          width: Math.round(safeNonNeg(dr.width, 0)),
+          scrollY: Math.round(safeNonNeg(dr.scrollY, 0)),
           ...(typeof dr.note === 'string' && dr.note.trim() ? { note: dr.note.trim().slice(0, 300) } : {}),
         };
         savedDrawings.push(entry);
         events.push({ kind: 'drawing', ...entry });
       });
+
+      events.sort((a, b) => safeNonNeg(a.t, 0) - safeNonNeg(b.t, 0));
+
+      const checklist = Array.isArray(data.checklist)
+        ? data.checklist
+            .slice(0, MAX_CHECKLIST)
+            .filter((c) => c && typeof c === 'object' && typeof c.label === 'string')
+            .map((c) => ({
+              id: String(c.id || ''),
+              label: c.label.slice(0, 160),
+              state: ['pass', 'flag', 'open'].includes(c.state) ? c.state : 'open',
+              note: typeof c.note === 'string' ? c.note.slice(0, 200) : '',
+            }))
+        : [];
+
+      const nowIso = new Date().toISOString();
+      meta = {
+        id,
+        dirName,
+        previewSlug: slug,
+        previewTitle: target?.title || data.previewTitle || slug,
+        channelId: target?.channelId || target?.meta?.channelId || null,
+        meta: target?.meta || null,
+        status: 'open',
+        reviewMode: audioName ? 'voice' : 'silent',
+        createdAt: nowIso,
+        durationSec: safeNonNeg(data.durationSec, 0),
+        clientWidth: Math.round(safeNonNeg(data.clientWidth, 0)),
+        clientHeight: Math.round(safeNonNeg(data.clientHeight, 0)),
+        isMobile: Boolean(data.isMobile),
+        audioFile: audioName,
+        drawings: savedDrawings,
+        checklist,
+        eventCount: events.length,
+        noteCount: events.filter((e) => e.kind === 'note').length,
+        dir: outDir,
+      };
+
+      writeAtomicFile(path.join(stageDir, 'timeline.json'), JSON.stringify({ meta, events }, null, 2));
+      writeAtomicFile(path.join(stageDir, 'status.json'), JSON.stringify({
+        status: 'open',
+        updatedAt: nowIso,
+        resolvedBy: null,
+        note: '',
+      }, null, 2));
+      writeAtomicFile(path.join(stageDir, 'summary.md'), buildSummaryMarkdown(meta, events, savedDrawings, audioName));
+      fs.renameSync(stageDir, outDir);
+    } catch (err) {
+      try {
+        fs.rmSync(stageDir, { recursive: true, force: true });
+      } catch (_) {}
+      throw err;
     }
-
-    events.sort((a, b) => (Number(a.t) || 0) - (Number(b.t) || 0));
-
-    const checklist = Array.isArray(data.checklist)
-      ? data.checklist
-          .filter((c) => c && typeof c === 'object' && typeof c.label === 'string')
-          .map((c) => ({
-            id: String(c.id || ''),
-            label: c.label.slice(0, 160),
-            state: ['pass', 'flag', 'open'].includes(c.state) ? c.state : 'open',
-            note: typeof c.note === 'string' ? c.note.slice(0, 200) : '',
-          }))
-      : [];
-
-    const nowIso = new Date().toISOString();
-    const meta = {
-      id,
-      dirName,
-      previewSlug: slug,
-      previewTitle: target?.title || data.previewTitle || slug,
-      channelId: target?.channelId || target?.meta?.channelId || null,
-      meta: target?.meta || null,
-      status: 'open',
-      reviewMode: audioName ? 'voice' : 'silent',
-      createdAt: nowIso,
-      durationSec: Number(data.durationSec) || 0,
-      clientWidth: Number(data.clientWidth) || 0,
-      clientHeight: Number(data.clientHeight) || 0,
-      isMobile: Boolean(data.isMobile),
-      audioFile: audioName,
-      drawings: savedDrawings,
-      checklist,
-      eventCount: events.length,
-      noteCount: events.filter((e) => e.kind === 'note').length,
-      dir: outDir,
-    };
-
-    writeAtomic(path.join(outDir, 'timeline.json'), JSON.stringify({ meta, events }, null, 2));
-    writeAtomic(path.join(outDir, 'status.json'), JSON.stringify({
-      status: 'open',
-      updatedAt: nowIso,
-      resolvedBy: null,
-      note: '',
-    }, null, 2));
-    writeAtomic(path.join(outDir, 'summary.md'), buildSummaryMarkdown(meta, events, savedDrawings, audioName));
 
     const record = {
       id,
@@ -298,10 +345,18 @@ export class ReviewStore {
     if (!found || !transcript) return null;
     const timelinePath = path.join(found.dirPath, 'timeline.json');
     if (!fs.existsSync(timelinePath)) return null;
-    const parsed = JSON.parse(fs.readFileSync(timelinePath, 'utf8'));
-    writeAtomic(path.join(found.dirPath, 'transcript.json'), JSON.stringify(transcript, null, 2));
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(timelinePath, 'utf8'));
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || !parsed.meta) return null;
+    const liveStatus = this._readStatus(found.dirPath);
+    if (liveStatus?.status) parsed.meta.status = liveStatus.status;
+    writeAtomicFile(path.join(found.dirPath, 'transcript.json'), JSON.stringify(transcript, null, 2));
     parsed.meta.transcriptFile = 'transcript.json';
-    writeAtomic(timelinePath, JSON.stringify(parsed, null, 2));
+    writeAtomicFile(timelinePath, JSON.stringify(parsed, null, 2));
     const md = buildSummaryMarkdown(
       parsed.meta,
       parsed.events || [],
@@ -309,7 +364,7 @@ export class ReviewStore {
       parsed.meta.audioFile || null,
       transcript,
     );
-    writeAtomic(path.join(found.dirPath, 'summary.md'), md);
+    writeAtomicFile(path.join(found.dirPath, 'summary.md'), md);
     return parsed.meta;
   }
 
@@ -321,7 +376,7 @@ export class ReviewStore {
     try {
       const parsed = JSON.parse(fs.readFileSync(timelinePath, 'utf8'));
       parsed.meta.webhook = webhookResult;
-      writeAtomic(timelinePath, JSON.stringify(parsed, null, 2));
+      writeAtomicFile(timelinePath, JSON.stringify(parsed, null, 2));
     } catch (_) {}
   }
 
@@ -329,7 +384,7 @@ export class ReviewStore {
     if (!fs.existsSync(this.reviewsDir)) return [];
     const dirs = fs
       .readdirSync(this.reviewsDir, { withFileTypes: true })
-      .filter((d) => d.isDirectory())
+      .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
       .map((d) => d.name)
       .sort()
       .reverse();
@@ -377,14 +432,26 @@ export class ReviewStore {
     const summaryPath = path.join(dirPath, 'summary.md');
     const transcriptPath = path.join(dirPath, 'transcript.json');
 
-    const timeline = fs.existsSync(timelinePath)
-      ? JSON.parse(fs.readFileSync(timelinePath, 'utf8'))
-      : { meta: { id: dirName }, events: [] };
+    let timeline = { meta: { id: dirName }, events: [] };
+    if (fs.existsSync(timelinePath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(timelinePath, 'utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+        timeline = parsed;
+      } catch {
+        return null;
+      }
+    }
     const status = this._readStatus(dirPath);
     const summary = fs.existsSync(summaryPath) ? fs.readFileSync(summaryPath, 'utf8') : '';
-    const transcript = fs.existsSync(transcriptPath)
-      ? JSON.parse(fs.readFileSync(transcriptPath, 'utf8'))
-      : null;
+    let transcript = null;
+    if (fs.existsSync(transcriptPath)) {
+      try {
+        transcript = JSON.parse(fs.readFileSync(transcriptPath, 'utf8'));
+      } catch {
+        transcript = null;
+      }
+    }
 
     const files = fs
       .readdirSync(dirPath, { withFileTypes: true })
@@ -418,19 +485,19 @@ export class ReviewStore {
       resolvedBy: String(resolvedBy || 'agent').slice(0, 80),
       note: String(note || '').slice(0, 500),
     };
-    writeAtomic(path.join(found.dirPath, 'status.json'), JSON.stringify(next, null, 2));
+    writeAtomicFile(path.join(found.dirPath, 'status.json'), JSON.stringify(next, null, 2));
 
     const timelinePath = path.join(found.dirPath, 'timeline.json');
     if (fs.existsSync(timelinePath)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(timelinePath, 'utf8'));
         parsed.meta.status = status;
-        writeAtomic(timelinePath, JSON.stringify(parsed, null, 2));
+        writeAtomicFile(timelinePath, JSON.stringify(parsed, null, 2));
         const transcriptPath = path.join(found.dirPath, 'transcript.json');
         const transcript = fs.existsSync(transcriptPath)
           ? JSON.parse(fs.readFileSync(transcriptPath, 'utf8'))
           : null;
-        writeAtomic(
+        writeAtomicFile(
           path.join(found.dirPath, 'summary.md'),
           buildSummaryMarkdown(
             parsed.meta,
@@ -450,9 +517,16 @@ export class ReviewStore {
   resolveArtifactPath(reviewId, fileName) {
     const found = this._resolveReviewDir(reviewId);
     if (!found) return null;
-    const cleanFile = path.basename(String(fileName || ''));
-    if (!cleanFile || cleanFile !== fileName) return null;
-    const full = assertPathInside(found.dirPath, cleanFile);
+    const rawFile = String(fileName || '');
+    if (!rawFile || rawFile.includes('\0') || rawFile.startsWith('.')) return null;
+    const cleanFile = path.basename(rawFile);
+    if (!cleanFile || cleanFile !== rawFile || cleanFile === '.' || cleanFile === '..') return null;
+    let full;
+    try {
+      full = assertPathInside(found.dirPath, cleanFile);
+    } catch {
+      return null;
+    }
     if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return null;
     return full;
   }

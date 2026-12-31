@@ -98,12 +98,33 @@ export function mimeForPath(filePath) {
   return MIME_BY_EXT[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
 }
 
+function resolveNearestExisting(p) {
+  const abs = path.resolve(p);
+  let probe = abs;
+  while (true) {
+    if (fs.existsSync(probe)) {
+      const realProbe = fs.realpathSync(probe);
+      const suffix = path.relative(probe, abs);
+      return suffix ? path.resolve(realProbe, suffix) : realProbe;
+    }
+    const parent = path.dirname(probe);
+    if (parent === probe) return abs;
+    probe = parent;
+  }
+}
+
 export function isPathInsideDir(parentDir, candidatePath) {
   if (!parentDir || !candidatePath) return false;
-  const root = fs.existsSync(parentDir) ? fs.realpathSync(parentDir) : path.resolve(parentDir);
-  const target = fs.existsSync(candidatePath) ? fs.realpathSync(candidatePath) : path.resolve(candidatePath);
+  const root = resolveNearestExisting(parentDir);
+  const target = resolveNearestExisting(candidatePath);
   const rel = path.relative(root, target);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function lastTagIndex(html, regex) {
+  let idx = -1;
+  for (const m of html.matchAll(regex)) idx = m.index;
+  return idx;
 }
 
 export function stripRevQueryParams(rawSearch) {
@@ -111,7 +132,7 @@ export function stripRevQueryParams(rawSearch) {
   const body = rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch;
   const kept = body
     .split('&')
-    .filter((part) => part !== '' && !/^__rev_(target|shell)(=|$)/.test(part));
+    .filter((part) => part !== '' && !/^__rev_(target|shell|sig)(=|$)/.test(part));
   return kept.length ? `?${kept.join('&')}` : '';
 }
 
@@ -121,15 +142,15 @@ export function injectBridge(html, { slot, slug, variantId, shellOrigin, theme =
   if (theme) {
     const safeTheme = escapeHtml(theme);
     if (/data-theme="[^"]*"/i.test(out)) {
-      out = out.replace(/data-theme="[^"]*"/i, `data-theme="${safeTheme}"`);
+      out = out.replace(/data-theme="[^"]*"/i, () => `data-theme="${safeTheme}"`);
     } else if (/<html\b/i.test(out)) {
-      out = out.replace(/<html(\b[^>]*)>/i, `<html$1 data-theme="${safeTheme}">`);
+      out = out.replace(/<html(\b[^>]*)>/i, (_, attrs) => `<html${attrs} data-theme="${safeTheme}">`);
     }
   }
 
   if (injectCss) {
     const styleTag = `<style data-review-studio-css>${injectCss.replace(/<\/style/gi, '<\\/style')}</style>`;
-    const headIdx = out.lastIndexOf('</head>');
+    const headIdx = lastTagIndex(out, /<\/head\s*>/gi);
     out = headIdx !== -1 ? out.slice(0, headIdx) + styleTag + out.slice(headIdx) : styleTag + out;
   }
 
@@ -138,7 +159,7 @@ export function injectBridge(html, { slot, slug, variantId, shellOrigin, theme =
     ? `<script data-review-studio-js>${injectJs.replace(/<\/script/gi, '<\\/script')}</script>`
     : '';
   const snippet = `<script>window.__RS_BRIDGE_CFG__=${cfg};</script><script type="module" src="/__review/iframe-bridge.js"></script>${customJs}`;
-  const idx = out.lastIndexOf('</body>');
+  const idx = lastTagIndex(out, /<\/body\s*>/gi);
   if (idx !== -1) return out.slice(0, idx) + snippet + out.slice(idx);
   return out + snippet;
 }
@@ -297,6 +318,15 @@ export function buildSafeUpstreamUrl(upstreamBase, reqPathname, reqSearch) {
   return forwardUrl;
 }
 
+function parseConnectionHeader(val) {
+  return new Set(
+    String(val || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
 export async function renderVariantResponse({
   c,
   resolved,
@@ -319,13 +349,18 @@ export async function renderVariantResponse({
     injectJs: [target.injectJs, variant.injectJs].filter(Boolean).join('\n'),
   };
 
-  const baseHeaders = (contentType) => {
+  const baseHeaders = (contentType, extra = {}) => {
     const h = new Headers({
       'Content-Type': contentType,
       'Cache-Control': 'no-store',
+      ...extra,
     });
     if (setCookie) h.append('Set-Cookie', setCookie);
     return h;
+  };
+  const SANDBOX_DOC_HEADERS = {
+    'Content-Security-Policy': 'sandbox allow-scripts allow-forms',
+    'Cross-Origin-Resource-Policy': 'same-origin',
   };
 
   async function finalizeHtml(rawHtml, urlForHook) {
@@ -343,17 +378,17 @@ export async function renderVariantResponse({
     return injectBridge(html, injectOpts);
   }
 
-  // 1. Inline HTML
+  // 1. Inline HTML (isolated in opaque sandbox origin so untrusted HTML cannot access preview origin cookies)
   if (variant.kind === 'html') {
     const html = await finalizeHtml(variant.html, `inline://${slug}/${variant.id}`);
-    return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8') });
+    return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8', SANDBOX_DOC_HEADERS) });
   }
 
-  // 2. Inline Markdown
+  // 2. Inline Markdown (isolated in opaque sandbox origin)
   if (variant.kind === 'markdown') {
     const doc = wrapMarkdownDocument(variant.markdown, `${target.title} — ${variant.label}`);
     const html = await finalizeHtml(doc, `markdown://${slug}/${variant.id}`);
-    return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8') });
+    return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8', SANDBOX_DOC_HEADERS) });
   }
 
   // 3. Single local file (sibling web assets allowed only for HTML files, never inside dataDir)
@@ -390,11 +425,17 @@ export async function renderVariantResponse({
       if (!fs.existsSync(sibling) || !fs.statSync(sibling).isFile()) {
         return c.text('Asset not found', 404);
       }
-      return new Response(fs.readFileSync(sibling), { status: 200, headers: baseHeaders(mimeForPath(sibling)) });
+      return new Response(fs.readFileSync(sibling), {
+        status: 200,
+        headers: baseHeaders(mimeForPath(sibling), {
+          'Access-Control-Allow-Origin': '*',
+          'Cross-Origin-Resource-Policy': 'cross-origin',
+        }),
+      });
     }
     const rawHtml = renderLocalFileAsHtml(variant.file, `${target.title} — ${variant.label}`);
     const html = await finalizeHtml(rawHtml, `file://${variant.file}`);
-    return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8') });
+    return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8', SANDBOX_DOC_HEADERS) });
   }
 
   // 4. Local static directory (blocks dotfiles, symlink escapes, and studio dataDir)
@@ -426,9 +467,22 @@ export async function renderVariantResponse({
       }
     }
     if (!fs.existsSync(targetFile) || !fs.statSync(targetFile).isFile()) {
-      const fallback = assertPathInside(variant.dir, variant.entry || 'index.html');
-      if (!path.extname(relPath) && fs.existsSync(fallback)) {
-        targetFile = fallback;
+      if (!path.extname(relPath)) {
+        const fallbackEntry = variant.entry || 'index.html';
+        if (hasDotSegment(fallbackEntry)) {
+          return c.text('Forbidden path', 403);
+        }
+        let fallback;
+        try {
+          fallback = assertPathInside(variant.dir, fallbackEntry);
+        } catch {
+          return c.text('Forbidden path', 403);
+        }
+        if (fs.existsSync(fallback) && fs.statSync(fallback).isFile()) {
+          targetFile = fallback;
+        } else {
+          return c.text('File not found', 404);
+        }
       } else {
         return c.text('File not found', 404);
       }
@@ -437,11 +491,12 @@ export async function renderVariantResponse({
       return c.text('Forbidden: path inside studio data directory', 403);
     }
     const mime = mimeForPath(targetFile);
+    const dirExtra = { 'Cross-Origin-Resource-Policy': 'same-origin' };
     if (mime.startsWith('text/html')) {
       const html = await finalizeHtml(fs.readFileSync(targetFile, 'utf8'), `dir://${targetFile}`);
-      return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8') });
+      return new Response(html, { status: 200, headers: baseHeaders('text/html; charset=utf-8', dirExtra) });
     }
-    return new Response(fs.readFileSync(targetFile), { status: 200, headers: baseHeaders(mime) });
+    return new Response(fs.readFileSync(targetFile), { status: 200, headers: baseHeaders(mime, dirExtra) });
   }
 
   // 5. Live HTTP/HTTPS reverse proxy
@@ -462,15 +517,23 @@ export async function renderVariantResponse({
       return c.text(`Blocked upstream path: ${err.message}`, 403);
     }
 
+    const reqHeaders = c.req.header();
+    const reqConnectionTokens = parseConnectionHeader(reqHeaders.connection);
     const outHeaders = new Headers();
-    for (const [k, v] of Object.entries(c.req.header())) {
+    for (const [k, v] of Object.entries(reqHeaders)) {
       const lk = k.toLowerCase();
       if (
         HOP_HEADERS.has(lk) ||
+        reqConnectionTokens.has(lk) ||
         lk === 'accept-encoding' ||
         lk === 'cookie' ||
         lk === 'if-none-match' ||
-        lk === 'if-modified-since'
+        lk === 'if-modified-since' ||
+        lk === 'forwarded' ||
+        lk.startsWith('x-forwarded-') ||
+        lk.startsWith('tailscale-') ||
+        lk.startsWith('x-webauth-') ||
+        lk.startsWith('x-review-studio-')
       ) {
         continue;
       }
@@ -508,26 +571,39 @@ export async function renderVariantResponse({
       return c.text(`Upstream unreachable: ${err?.message || 'fetch failed'}`, 502);
     }
 
+    const respConnectionTokens = parseConnectionHeader(upstreamRes.headers.get('connection'));
     const respHeaders = new Headers();
     upstreamRes.headers.forEach((v, k) => {
       const lk = k.toLowerCase();
-      if (HOP_HEADERS.has(lk) || lk === 'set-cookie') return;
+      if (HOP_HEADERS.has(lk) || respConnectionTokens.has(lk) || lk === 'set-cookie') return;
       if (lk === 'location') {
+        const trimmed = v.trim();
+        if (!trimmed || trimmed.startsWith('//')) return;
         try {
-          const loc = new URL(v, forwardUrl);
+          const loc = new URL(trimmed, forwardUrl);
+          if (loc.protocol !== 'http:' && loc.protocol !== 'https:') return;
           if (loc.origin === upstreamBase.origin) {
-            respHeaders.set('location', loc.pathname + loc.search + loc.hash);
+            const safePath = loc.pathname.replace(/^\/+/, '/') || '/';
+            respHeaders.set('location', safePath + loc.search + loc.hash);
             return;
           }
+          respHeaders.set('location', loc.href);
         } catch (_) {}
+        return;
       }
       respHeaders.set(k, v);
     });
-    // Force no-store on all proxied responses so switching variants never serves stale cached assets
+    // Force no-store and same-origin CORP on all proxied responses so switching variants never serves stale cached assets
+    // and opaque-origin sandboxed documents cannot embed proxied resources
     respHeaders.set('cache-control', 'no-store');
+    respHeaders.set('cross-origin-resource-policy', 'same-origin');
     if (setCookie) respHeaders.append('set-cookie', setCookie);
 
-    const noBody = method === 'HEAD' || upstreamRes.status === 204 || upstreamRes.status === 304;
+    const noBody =
+      method === 'HEAD' ||
+      upstreamRes.status === 204 ||
+      upstreamRes.status === 205 ||
+      upstreamRes.status === 304;
     if (noBody) {
       return new Response(null, { status: upstreamRes.status, headers: respHeaders });
     }

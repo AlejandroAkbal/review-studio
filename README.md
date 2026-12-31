@@ -120,7 +120,7 @@ Add Review Studio to your agent's MCP configuration:
 | `remove_target` | Remove a target by slug. |
 | `list_reviews` | List saved reviews newest-first, filtered by `slug`, `status`, or `limit`. |
 | `get_review` | Read `summary.md`, structured timeline events, checklist states, transcript, and artifact list. |
-| `get_review_artifact` | Return `drawing-*.png` as an MCP image block, Markdown/text/SVG inline, or JSON and binary audio as file path metadata. |
+| `get_review_artifact` | Return `drawing-*.png` as an MCP image block, Markdown/text/JSON/SVG inline, or binary audio as file path metadata. |
 | `resolve_review` | Update review status (`open`, `in_progress`, or `resolved`) with an agent note. |
 
 A portable agent skill is included at [`skills/review-studio/SKILL.md`](./skills/review-studio/SKILL.md).
@@ -210,7 +210,7 @@ Every flag and default below matches [`src/cli.mjs`](./src/cli.mjs), [`src/serve
 | `--plugin <path>` | | | Load an ESM plugin file (repeatable). |
 | `--webhook-url <url>` | `REVIEW_WEBHOOK_URL` | | Webhook endpoint called asynchronously after review save. |
 | `--webhook-secret-file <p>` | `REVIEW_WEBHOOK_SECRET_FILE` | | File path holding the HMAC-SHA256 webhook secret (`REVIEW_WEBHOOK_SECRET` also supported). |
-| `--webhook-format <fmt>` | | `generic` | Payload and signature format (`generic` or `openbot`; `REVIEW_WEBHOOK_FORMAT` applies to programmatic `HookRunner`). |
+| `--webhook-format <fmt>` | `REVIEW_WEBHOOK_FORMAT` | `generic` | Payload and signature format (`generic` or `openbot`). |
 | `--on-review <cmd>` | `REVIEW_ON_REVIEW_CMD` | | Shell command executed on review submit. |
 | `--transcribe-cmd <cmd>` | `REVIEW_TRANSCRIBE_CMD` | | Local transcription command (stdout parsed as JSON or plain text, 60s timeout). |
 | `--no-remote` | | `false` | Restrict reverse-proxying to `localhost` / `127.0.0.1` targets only. |

@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { validateUpstreamUrl, verifyUpstreamDns } from './config.mjs';
 
 export class HookRunner {
   constructor({
@@ -130,12 +131,14 @@ export class HookRunner {
     if (!url && this.webhookConfigPath && fs.existsSync(this.webhookConfigPath)) {
       try {
         const cfg = JSON.parse(fs.readFileSync(this.webhookConfigPath, 'utf8'));
-        url = cfg.url || '';
-        secretPath = cfg.secretPath || '';
-        secret = cfg.secret || '';
+        if (cfg.url) url = cfg.url;
+        if (cfg.secretPath) secretPath = cfg.secretPath;
+        if (cfg.secret) secret = cfg.secret;
         if (cfg.format) format = cfg.format;
         if (cfg.eventType) eventType = cfg.eventType;
-      } catch (_) {}
+      } catch (err) {
+        console.error(`[review-studio] failed to parse webhook config (${this.webhookConfigPath}): ${err?.message || err}`);
+      }
     }
 
     if (!secret && secretPath && fs.existsSync(secretPath)) {
@@ -148,6 +151,16 @@ export class HookRunner {
   async deliverWebhook(payload, target = null) {
     const cfg = this._resolveWebhookConfig(target);
     if (!cfg.url) return { sent: false, reason: 'not_configured' };
+
+    let parsedUrl;
+    try {
+      parsedUrl = validateUpstreamUrl(cfg.url, { allowRemote: true });
+      await verifyUpstreamDns(parsedUrl);
+    } catch (err) {
+      const error = err?.message || 'blocked_webhook_url';
+      console.error(`[review-studio] blocked webhook URL: ${error}`);
+      return { sent: false, reason: 'blocked_url', error };
+    }
 
     const rawId = String(payload?.reviewId || crypto.randomUUID()).replace(/[^A-Za-z0-9._:-]/g, '-');
     const deliveryId = `review-${rawId}`.slice(0, 256);
@@ -194,15 +207,27 @@ export class HookRunner {
           headers['x-review-studio-signature'] = `sha256=${sig}`;
         }
 
-        const res = await fetch(cfg.url, {
+        const res = await fetch(parsedUrl.toString(), {
           method: 'POST',
           headers,
           body: bodyBuf,
+          redirect: 'manual',
           signal: AbortSignal.timeout(15_000),
         });
         if (res.ok) {
           console.log(`[review-studio] webhook delivered (${deliveryId}, format=${cfg.format}, status=${res.status}, attempt=${attempt})`);
           return { sent: true, status: res.status, attempt, format: cfg.format };
+        }
+        if (res.status >= 300 && res.status < 400) {
+          lastResult = {
+            sent: false,
+            status: res.status,
+            attempt,
+            reason: 'redirect_blocked',
+            error: `Webhook redirect (HTTP ${res.status}) blocked`,
+          };
+          console.error(`[review-studio] webhook redirect blocked (HTTP ${res.status}, attempt=${attempt})`);
+          break;
         }
         const errText = await res.text().catch(() => '');
         lastResult = { sent: false, status: res.status, attempt, error: errText.slice(0, 200) };

@@ -102,7 +102,7 @@ const viewports = Array.isArray(BOOT.viewports) && BOOT.viewports.length
 let activeVariantId = BOOT.variants[0]?.id || 'preview';
 let compareVariantId = getBaselineVariant()?.id || BOOT.variants[0]?.id || 'preview';
 let compareOn = false;
-const initialRoute = BOOT.variants[0]?.initialPath || '/';
+const initialRoute = sanitizeRoutePath(BOOT.variants[0]?.initialPath || '/');
 let lastCompareRoute = initialRoute;
 let viewportWidth = viewports[0]?.width ?? 393;
 let currentRoute = initialRoute;
@@ -114,6 +114,9 @@ let routeIndex = 0;
 let suppressHistoryPushUntil = 0;
 const frameReady = { primary: false, compare: false };
 const expectedReplace = { primary: null, compare: null };
+const loadedVariant = { primary: null, compare: null };
+const pendingBridgeNav = { primary: null, compare: null };
+let bridgeNavSeq = 0;
 
 // Checklist state
 const checklistState = (BOOT.checklist || []).map((item) => ({
@@ -188,17 +191,59 @@ function slotOrigin(slot) {
   return BOOT.previewOrigin || window.location.origin;
 }
 
+function isSandboxedVariant(v) {
+  return Boolean(v && (v.kind === 'file' || v.kind === 'html' || v.kind === 'markdown'));
+}
+
+function isSlotSandboxed(slot) {
+  const loaded = loadedVariant[slot];
+  const selected = getVariant(slot === 'compare' ? compareVariantId : activeVariantId);
+  return isSandboxedVariant(loaded || selected);
+}
+
+function framePostOrigin(slot) {
+  return isSlotSandboxed(slot) ? '*' : slotOrigin(slot);
+}
+
+function sanitizeRoutePath(rawPath) {
+  const raw = typeof rawPath === 'string' ? rawPath.trim() : '';
+  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || /^\/\\/.test(raw)) {
+    return '/';
+  }
+  try {
+    const sentinel = 'http://review-studio.invalid';
+    const parsed = new URL(raw, sentinel);
+    if (parsed.origin !== sentinel) return '/';
+    const clean = parsed.pathname + parsed.search + parsed.hash;
+    if (clean === '/__review' || clean.startsWith('/__review/')) return '/';
+    return clean;
+  } catch {
+    return '/';
+  }
+}
+
 function buildFrameUrl(variant, slot, routePath = '/') {
-  const cleanRoute = routePath.startsWith('/') ? routePath : '/';
+  const cleanRoute = sanitizeRoutePath(routePath);
   const baseOrigin = slotOrigin(slot);
-  if (variant.kind === 'file' || variant.kind === 'html' || variant.kind === 'markdown') {
-    const suffix = variant.kind === 'file' ? '/' : '';
-    const u = new URL(`/__review/render/${encodeURIComponent(BOOT.slug)}/${encodeURIComponent(variant.id)}${suffix}`, baseOrigin);
+  const sig = slot === 'compare' ? variant.compareSig : variant.primarySig;
+  if (isSandboxedVariant(variant)) {
+    const sigSeg = variant.kind === 'file' && sig ? `/~${encodeURIComponent(sig)}/` : variant.kind === 'file' ? '/' : '';
+    const u = new URL(`/__review/render/${encodeURIComponent(BOOT.slug)}/${encodeURIComponent(variant.id)}${sigSeg}`, baseOrigin);
     u.searchParams.set('slot', slot);
+    u.searchParams.set('__rev_target', `${BOOT.slug}:${variant.id}`);
+    if (sig && !(variant.kind === 'file')) u.searchParams.set('__rev_sig', sig);
     return u.toString();
   }
-  const u = new URL(cleanRoute, baseOrigin);
+  const expectedOrigin = new URL(baseOrigin).origin;
+  const u = new URL(cleanRoute, expectedOrigin);
+  if (u.origin !== expectedOrigin) {
+    const fallback = new URL('/', expectedOrigin);
+    fallback.searchParams.set('__rev_target', `${BOOT.slug}:${variant.id}`);
+    if (sig) fallback.searchParams.set('__rev_sig', sig);
+    return fallback.toString();
+  }
   u.searchParams.set('__rev_target', `${BOOT.slug}:${variant.id}`);
+  if (sig) u.searchParams.set('__rev_sig', sig);
   return u.toString();
 }
 
@@ -237,21 +282,56 @@ function updateRouteDisplay(clean) {
   }
 }
 
+function cancelPendingBridgeNav(slot) {
+  const pending = pendingBridgeNav[slot];
+  if (pending) {
+    clearTimeout(pending.timer);
+    pendingBridgeNav[slot] = null;
+  }
+}
+
+function scheduleBridgeFallback(slot, onTimeout) {
+  cancelPendingBridgeNav(slot);
+  const requestId = `nav-${slot}-${++bridgeNavSeq}`;
+  const timer = setTimeout(() => {
+    if (pendingBridgeNav[slot]?.requestId !== requestId) return;
+    pendingBridgeNav[slot] = null;
+    onTimeout();
+  }, 250);
+  pendingBridgeNav[slot] = { requestId, timer };
+  return requestId;
+}
+
 function loadFrame(slot, variantId, routePath = '/', { replace = false } = {}) {
   const v = getVariant(variantId);
   if (!v) return;
+  cancelPendingBridgeNav(slot);
+  const prev = loadedVariant[slot];
   const iframe = slot === 'compare' ? frameCompare : framePrimary;
   const labelEl = slot === 'compare' ? compareLabelEl : primaryLabelEl;
   const loader = slot === 'compare' ? compareLoader : primaryLoader;
   labelEl.textContent = v.label;
   loader.classList.add('loading');
   const nextUrl = buildFrameUrl(v, slot, routePath);
-  if (replace && frameReady[slot] && iframe.contentWindow) {
+  const canReplaceViaBridge =
+    replace &&
+    frameReady[slot] &&
+    iframe.contentWindow &&
+    prev &&
+    !isSandboxedVariant(prev) &&
+    !isSandboxedVariant(v);
+  loadedVariant[slot] = v;
+  frameReady[slot] = false;
+  if (canReplaceViaBridge) {
     expectedReplace[slot] = routePath;
+    const requestId = scheduleBridgeFallback(slot, () => {
+      iframe.src = nextUrl;
+    });
     try {
-      iframe.contentWindow.postMessage({ type: 'ob-review-nav-replace', url: nextUrl }, slotOrigin(slot));
+      iframe.contentWindow.postMessage({ type: 'ob-review-nav-replace', url: nextUrl, requestId }, slotOrigin(slot));
       return;
     } catch (_) {
+      cancelPendingBridgeNav(slot);
       expectedReplace[slot] = null;
     }
   }
@@ -259,13 +339,32 @@ function loadFrame(slot, variantId, routePath = '/', { replace = false } = {}) {
   iframe.src = nextUrl;
 }
 
+function reloadFrame(slot, variantId) {
+  const iframe = slot === 'compare' ? frameCompare : framePrimary;
+  const loader = slot === 'compare' ? compareLoader : primaryLoader;
+  if (frameReady[slot] && iframe.contentWindow) {
+    loader.classList.add('loading');
+    frameReady[slot] = false;
+    const requestId = scheduleBridgeFallback(slot, () => {
+      loadFrame(slot, variantId, currentRoute);
+    });
+    try {
+      iframe.contentWindow.postMessage({ type: 'ob-review-reload', requestId }, framePostOrigin(slot));
+      return;
+    } catch (_) {
+      cancelPendingBridgeNav(slot);
+    }
+  }
+  loadFrame(slot, variantId, currentRoute);
+}
+
 function broadcastRecordingState() {
   const activeRec = recording && !paused;
   const activeDraw = drawMode && !paused;
   const msg = { type: 'ob-review-state', recording: activeRec, drawMode: activeDraw };
-  try { framePrimary.contentWindow?.postMessage(msg, slotOrigin('primary')); } catch (_) {}
+  try { framePrimary.contentWindow?.postMessage(msg, framePostOrigin('primary')); } catch (_) {}
   if (compareOn) {
-    try { frameCompare.contentWindow?.postMessage(msg, slotOrigin('compare')); } catch (_) {}
+    try { frameCompare.contentWindow?.postMessage(msg, framePostOrigin('compare')); } catch (_) {}
   }
 }
 
@@ -459,12 +558,14 @@ function initHeader() {
     pageSelectEl.hidden = false;
     routeDisplayEl.hidden = true;
     pageSelectEl.addEventListener('change', async () => {
-      const nextPath = pageSelectEl.value || '/';
+      const nextPath = sanitizeRoutePath(pageSelectEl.value || '/');
       if (recording && strokes.length) await captureAnnotatedSnapshot();
       updateRouteDisplay(nextPath);
       recordRouteInHistory(nextPath);
-      loadFrame('primary', activeVariantId, nextPath, { replace: true });
-      if (compareOn) {
+      if (!isSandboxedVariant(getVariant(activeVariantId))) {
+        loadFrame('primary', activeVariantId, nextPath, { replace: true });
+      }
+      if (compareOn && !isSandboxedVariant(getVariant(compareVariantId))) {
         lastCompareRoute = nextPath;
         loadFrame('compare', compareVariantId, nextPath, { replace: true });
       }
@@ -483,8 +584,10 @@ function initHeader() {
     syncBackButton();
     suppressHistoryPushUntil = Date.now() + 1200;
     updateRouteDisplay(prevPath);
-    loadFrame('primary', activeVariantId, prevPath, { replace: true });
-    if (compareOn) {
+    if (!isSandboxedVariant(getVariant(activeVariantId))) {
+      loadFrame('primary', activeVariantId, prevPath, { replace: true });
+    }
+    if (compareOn && !isSandboxedVariant(getVariant(compareVariantId))) {
       lastCompareRoute = prevPath;
       loadFrame('compare', compareVariantId, prevPath, { replace: true });
     }
@@ -494,16 +597,8 @@ function initHeader() {
   });
 
   navReloadBtn.addEventListener('click', () => {
-    primaryLoader.classList.add('loading');
-    try { framePrimary.contentWindow?.postMessage({ type: 'ob-review-reload' }, slotOrigin('primary')); } catch (_) {
-      loadFrame('primary', activeVariantId, currentRoute, { replace: true });
-    }
-    if (compareOn) {
-      compareLoader.classList.add('loading');
-      try { frameCompare.contentWindow?.postMessage({ type: 'ob-review-reload' }, slotOrigin('compare')); } catch (_) {
-        loadFrame('compare', compareVariantId, currentRoute, { replace: true });
-      }
-    }
+    reloadFrame('primary', activeVariantId);
+    if (compareOn) reloadFrame('compare', compareVariantId);
   });
 
   checklistBtn.addEventListener('click', () => {
@@ -519,13 +614,11 @@ function initHeader() {
 }
 
 framePrimary.addEventListener('load', () => {
-  frameReady.primary = true;
   primaryLoader.classList.remove('loading');
   broadcastRecordingState();
 });
 
 frameCompare.addEventListener('load', () => {
-  frameReady.compare = true;
   compareLoader.classList.remove('loading');
   broadcastRecordingState();
 });
@@ -533,41 +626,61 @@ frameCompare.addEventListener('load', () => {
 const pendingCaptures = new Map();
 
 window.addEventListener('message', (ev) => {
-  const fromPrimary = ev.source === framePrimary.contentWindow && ev.origin === slotOrigin('primary');
-  const fromCompare = ev.source === frameCompare.contentWindow && ev.origin === slotOrigin('compare');
+  const primarySandboxed = isSlotSandboxed('primary');
+  const compareSandboxed = isSlotSandboxed('compare');
+  const fromPrimary =
+    ev.source === framePrimary.contentWindow &&
+    (ev.origin === slotOrigin('primary') || (primarySandboxed && ev.origin === 'null'));
+  const fromCompare =
+    ev.source === frameCompare.contentWindow &&
+    (ev.origin === slotOrigin('compare') || (compareSandboxed && ev.origin === 'null'));
   if (!fromPrimary && !fromCompare) return;
 
   const msg = ev.data;
   if (!msg || typeof msg !== 'object') return;
   const trustedSlot = fromCompare ? 'compare' : 'primary';
 
-  if (msg.type === 'ob-review-route') {
-    const clean = (msg.path || '/').startsWith('/__review/') ? '/' : (msg.path || '/');
+  if (msg.type === 'ob-review-ack') {
+    if (msg.requestId && pendingBridgeNav[trustedSlot]?.requestId === msg.requestId) {
+      cancelPendingBridgeNav(trustedSlot);
+    }
+  } else if (msg.type === 'ob-review-route') {
+    cancelPendingBridgeNav(trustedSlot);
+    const clean = sanitizeRoutePath(msg.path);
     const slot = trustedSlot;
     frameReady[slot] = true;
 
+    const slotFixed = isSlotSandboxed(slot);
     const wasExpected = expectedReplace[slot] === clean;
-    if (wasExpected) expectedReplace[slot] = null;
+    if (wasExpected || slotFixed) expectedReplace[slot] = null;
 
     if (slot === 'primary') {
-      const changed = clean !== currentRoute;
-      updateRouteDisplay(clean);
-      if (changed && !wasExpected) recordRouteInHistory(clean);
-      if (compareOn && clean !== lastCompareRoute && !clean.startsWith('/__review')) {
-        lastCompareRoute = clean;
-        loadFrame('compare', compareVariantId, clean, { replace: true });
+      if (!slotFixed) {
+        const changed = clean !== currentRoute;
+        updateRouteDisplay(clean);
+        if (changed && !wasExpected) recordRouteInHistory(clean);
+        const compareFixed = isSandboxedVariant(getVariant(compareVariantId));
+        if (compareOn && !compareFixed && clean !== lastCompareRoute && !clean.startsWith('/__review')) {
+          lastCompareRoute = clean;
+          loadFrame('compare', compareVariantId, clean, { replace: true });
+        }
       }
     } else if (slot === 'compare') {
-      const changed = clean !== lastCompareRoute;
-      lastCompareRoute = clean;
-      if (compareOn && changed && !wasExpected && clean !== currentRoute && !clean.startsWith('/__review')) {
-        updateRouteDisplay(clean);
-        recordRouteInHistory(clean);
-        loadFrame('primary', activeVariantId, clean, { replace: true });
+      if (!slotFixed) {
+        const changed = clean !== lastCompareRoute;
+        lastCompareRoute = clean;
+        const primaryFixed = isSandboxedVariant(getVariant(activeVariantId));
+        if (compareOn && changed && !wasExpected && clean !== currentRoute && !clean.startsWith('/__review')) {
+          updateRouteDisplay(clean);
+          recordRouteInHistory(clean);
+          if (!primaryFixed) {
+            loadFrame('primary', activeVariantId, clean, { replace: true });
+          }
+        }
       }
     }
     broadcastRecordingState();
-    if (recording && !paused && !wasExpected) {
+    if (recording && !paused && !wasExpected && !slotFixed) {
       logEvent({
         kind: 'route',
         variant: getVariant(msg.variantId)?.label || msg.variantId,
@@ -582,7 +695,7 @@ window.addEventListener('message', (ev) => {
     logEvent({
       kind: 'click',
       variant: getVariant(msg.variantId)?.label || msg.variantId,
-      route: msg.path || currentRoute,
+      route: msg.path ? sanitizeRoutePath(msg.path) : currentRoute,
       scrollY: msg.scrollY || 0,
       tag: msg.tag,
       label: msg.label,
@@ -600,7 +713,7 @@ window.addEventListener('message', (ev) => {
       kind: safeCustomKind,
       detail: String(msg.detail || '').slice(0, 500),
       variant: getVariant(msg.variantId)?.label || msg.variantId,
-      route: msg.path || currentRoute,
+      route: msg.path ? sanitizeRoutePath(msg.path) : currentRoute,
       scrollY: msg.scrollY || 0,
     });
   } else if (msg.type === 'ob-review-scroll') {
@@ -752,7 +865,7 @@ async function requestIframeScreenshot(slot = 'primary') {
       resolve(res);
     });
     try {
-      targetFrame.contentWindow?.postMessage({ type: 'ob-review-capture', requestId: reqId }, slotOrigin(slot));
+      targetFrame.contentWindow?.postMessage({ type: 'ob-review-capture', requestId: reqId }, framePostOrigin(slot));
     } catch (_) {
       clearTimeout(timer);
       pendingCaptures.delete(reqId);
@@ -763,6 +876,10 @@ async function requestIframeScreenshot(slot = 'primary') {
 
 function drawSnapToCanvas(cctx, snap, dx, dy, outW, outH) {
   return new Promise((resolve) => {
+    if (!snap || typeof snap.pngDataUrl !== 'string' || !snap.pngDataUrl.startsWith('data:image/png;base64,')) {
+      resolve();
+      return;
+    }
     const img = new Image();
     img.onload = () => {
       const natW = img.naturalWidth || img.width || outW;

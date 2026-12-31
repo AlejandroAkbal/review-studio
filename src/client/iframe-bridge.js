@@ -44,6 +44,10 @@ if (!window.__RS_BRIDGE_LOADED__) {
     const u = new URL(window.location.href);
     u.searchParams.delete('__rev_target');
     u.searchParams.delete('__rev_shell');
+    u.searchParams.delete('__rev_sig');
+    if (u.pathname === '/__review' || u.pathname.startsWith('/__review/')) {
+      return `/${u.hash}`;
+    }
     return u.pathname + u.search + u.hash;
   }
 
@@ -216,11 +220,13 @@ if (!window.__RS_BRIDGE_LOADED__) {
         try {
           const parsed = new URL(msg.url, window.location.href);
           if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.origin === window.location.origin) {
+            if (msg.requestId) post({ type: 'ob-review-ack', requestId: msg.requestId });
             window.location.replace(parsed.href);
           }
         } catch (_) {}
       }
     } else if (msg.type === 'ob-review-reload') {
+      if (msg.requestId) post({ type: 'ob-review-ack', requestId: msg.requestId });
       window.location.reload();
     } else if (msg.type === 'ob-review-capture') {
       try {
