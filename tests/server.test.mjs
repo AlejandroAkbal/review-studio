@@ -591,18 +591,31 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
     assert.equal(jsRes.status, 200);
     const src = await jsRes.text();
 
-    // Extract and run the real helper functions from shell.js in a clean VM context
+    // Extract and run the real helper functions and load/message wiring from shell.js in a clean VM context
     const fnBlock = [
       src.match(/function isSandboxedVariant[\s\S]*?\n\}/)?.[0],
+      src.match(/function isSlotSandboxed[\s\S]*?\n\}/)?.[0],
+      src.match(/function framePostOrigin[\s\S]*?\n\}/)?.[0],
       src.match(/function sanitizeRoutePath[\s\S]*?\n\}/)?.[0],
       src.match(/function buildFrameUrl[\s\S]*?\n\}/)?.[0],
+      src.match(/function cancelPendingBridgeNav[\s\S]*?\n\}/)?.[0],
+      src.match(/function scheduleBridgeFallback[\s\S]*?\n\}/)?.[0],
       src.match(/function loadFrame[\s\S]*?\n\}/)?.[0],
+      src.match(/function reloadFrame[\s\S]*?\n\}/)?.[0],
+      src.match(/framePrimary\.addEventListener\('load',[\s\S]*?\n\}\);/)?.[0],
+      src.match(/frameCompare\.addEventListener\('load',[\s\S]*?\n\}\);/)?.[0],
+      src.match(/window\.addEventListener\('message',[\s\S]*?\n\}\);/)?.[0],
       src.match(/function drawSnapToCanvas[\s\S]*?\n\}/)?.[0],
     ].join('\n');
     assert.ok(
       fnBlock.includes('sanitizeRoutePath') &&
         fnBlock.includes('buildFrameUrl') &&
+        fnBlock.includes('cancelPendingBridgeNav') &&
+        fnBlock.includes('scheduleBridgeFallback') &&
         fnBlock.includes('loadFrame') &&
+        fnBlock.includes('reloadFrame') &&
+        fnBlock.includes("framePrimary.addEventListener('load'") &&
+        fnBlock.includes("window.addEventListener('message'") &&
         fnBlock.includes('drawSnapToCanvas'),
     );
 
@@ -618,53 +631,151 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
       }
     }
     const posted = [];
+    const listeners = { primary: {}, compare: {}, window: {} };
+    const makeClassList = () => {
+      const classes = new Set();
+      return {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        contains: (c) => classes.has(c),
+      };
+    };
     const fakeFramePrimary = {
       src: '',
       contentWindow: { postMessage: (msg, origin) => posted.push({ slot: 'primary', msg, origin }) },
+      addEventListener: (ev, fn) => { listeners.primary[ev] = fn; },
     };
     const fakeFrameCompare = {
       src: '',
       contentWindow: { postMessage: (msg, origin) => posted.push({ slot: 'compare', msg, origin }) },
+      addEventListener: (ev, fn) => { listeners.compare[ev] = fn; },
     };
+    const primaryLoader = { classList: makeClassList() };
+    const compareLoader = { classList: makeClassList() };
     const variants = [
       { id: 'inline', label: 'Inline', kind: 'html', baseline: true, primarySig: 'sig-inline-p', compareSig: 'sig-inline-c' },
       { id: 'dir', label: 'Directory', kind: 'dir', primarySig: 'sig-dir-p', compareSig: 'sig-dir-c' },
       { id: 'proxy', label: 'Proxy', kind: 'proxy', primarySig: 'sig-proxy-p', compareSig: 'sig-proxy-c' },
     ];
+    const timers = new Map();
+    let timerSeq = 0;
     const sandbox = {
       URL,
       Image: FakeImage,
+      setTimeout: (fn) => {
+        const id = ++timerSeq;
+        timers.set(id, fn);
+        return id;
+      },
+      clearTimeout: (id) => {
+        timers.delete(id);
+      },
       BOOT: { slug: 'demo-app', variants, previewOrigin: 'http://127.0.0.1:19434', compareOrigin: 'http://127.0.0.1:19436' },
+      window: {
+        location: { origin: 'http://127.0.0.1:19433' },
+        addEventListener: (ev, fn) => { listeners.window[ev] = fn; },
+      },
       slotOrigin: (slot) => (slot === 'compare' ? 'http://127.0.0.1:19436' : 'http://127.0.0.1:19434'),
       getVariant: (id) => variants.find((v) => v.id === id) || variants[0],
+      activeVariantId: 'proxy',
+      compareVariantId: 'inline',
+      compareOn: false,
+      currentRoute: '/',
+      lastCompareRoute: '/',
+      recording: false,
+      paused: false,
+      drawMode: false,
+      pendingCaptures: new Map(),
+      broadcastRecordingState() {},
+      updateRouteDisplay(p) { sandbox.currentRoute = p; },
+      recordRouteInHistory() {},
+      logEvent() {},
       framePrimary: fakeFramePrimary,
       frameCompare: fakeFrameCompare,
       primaryLabelEl: { textContent: '' },
       compareLabelEl: { textContent: '' },
-      primaryLoader: { classList: { add() {}, remove() {} } },
-      compareLoader: { classList: { add() {}, remove() {} } },
+      primaryLoader,
+      compareLoader,
       frameReady: { primary: false, compare: false },
       expectedReplace: { primary: null, compare: null },
       loadedVariant: { primary: null, compare: null },
+      pendingBridgeNav: { primary: null, compare: null },
+      bridgeNavSeq: 0,
     };
-    vm.runInNewContext(`${fnBlock}; this.exports = { sanitizeRoutePath, buildFrameUrl, loadFrame, drawSnapToCanvas };`, sandbox);
-    const { sanitizeRoutePath, buildFrameUrl, loadFrame, drawSnapToCanvas } = sandbox.exports;
+    vm.runInNewContext(`${fnBlock}; this.exports = { sanitizeRoutePath, buildFrameUrl, loadFrame, reloadFrame, drawSnapToCanvas };`, sandbox);
+    const { sanitizeRoutePath, buildFrameUrl, loadFrame, reloadFrame, drawSnapToCanvas } = sandbox.exports;
 
-    // Switching out of a sandboxed inline HTML frame to a directory variant must set iframe.src directly (not postMessage)
-    loadFrame('primary', 'inline', '/');
-    sandbox.frameReady.primary = true;
-    assert.ok(fakeFramePrimary.src.includes('/__review/render/demo-app/inline'));
+    // Plain-text/503 proxy error fires iframe load without ob-review-route: switching to dir must use direct iframe.src and clear loader
+    loadFrame('primary', 'proxy', '/');
+    assert.equal(primaryLoader.classList.contains('loading'), true);
+    listeners.primary.load();
+    assert.equal(primaryLoader.classList.contains('loading'), false);
+    posted.length = 0;
+    loadFrame('primary', 'dir', '/', { replace: true });
+    assert.equal(posted.length, 0);
+    assert.ok(fakeFramePrimary.src.includes('__rev_target=demo-app%3Adir'));
+    listeners.window.message({
+      source: fakeFramePrimary.contentWindow,
+      origin: 'http://127.0.0.1:19434',
+      data: { type: 'ob-review-route', path: '/', variantId: 'dir' },
+    });
+    listeners.primary.load();
+    assert.equal(primaryLoader.classList.contains('loading'), false);
+
+    // Switching between two compatible bridged frames uses bridge nav-replace and cancels fallback once ack arrives
+    posted.length = 0;
+    loadFrame('primary', 'proxy', '/about', { replace: true });
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].msg.type, 'ob-review-nav-replace');
+    assert.equal(posted[0].origin, 'http://127.0.0.1:19434');
+    assert.equal(timers.size, 1);
+    listeners.window.message({
+      source: fakeFramePrimary.contentWindow,
+      origin: 'http://127.0.0.1:19434',
+      data: { type: 'ob-review-ack', requestId: posted[0].msg.requestId },
+    });
+    assert.equal(timers.size, 0);
+
+    // If that proxy navigation lands on a 503 plain-text page (load without ob-review-route), reload and tab switches use direct iframe.src
+    listeners.primary.load();
+    posted.length = 0;
+    reloadFrame('primary', 'proxy');
+    assert.equal(posted.length, 0);
+    assert.ok(fakeFramePrimary.src.includes('__rev_target=demo-app%3Aproxy'));
+    listeners.primary.load();
     posted.length = 0;
     loadFrame('primary', 'dir', '/', { replace: true });
     assert.equal(posted.length, 0);
     assert.ok(fakeFramePrimary.src.includes('__rev_target=demo-app%3Adir'));
 
-    // Switching between two compatible non-sandboxed frames still uses bridge nav-replace
-    sandbox.frameReady.primary = true;
-    loadFrame('primary', 'proxy', '/about', { replace: true });
+    // If an in-iframe link silently lands on an unbridged page while frameReady was true, unacked nav-replace falls back to iframe.src
+    listeners.window.message({
+      source: fakeFramePrimary.contentWindow,
+      origin: 'http://127.0.0.1:19434',
+      data: { type: 'ob-review-route', path: '/', variantId: 'dir' },
+    });
+    posted.length = 0;
+    fakeFramePrimary.src = 'http://127.0.0.1:19434/stale';
+    loadFrame('primary', 'proxy', '/', { replace: true });
     assert.equal(posted.length, 1);
-    assert.equal(posted[0].msg.type, 'ob-review-nav-replace');
-    assert.equal(posted[0].origin, 'http://127.0.0.1:19434');
+    assert.equal(timers.size, 1);
+    // Simulate no ack from unbridged document: fallback timer fires and sets iframe.src directly
+    const [fallbackFn] = timers.values();
+    fallbackFn();
+    assert.ok(fakeFramePrimary.src.includes('__rev_target=demo-app%3Aproxy'));
+
+    // Switching out of a sandboxed inline HTML frame to a directory variant must set iframe.src directly (not postMessage)
+    loadFrame('primary', 'inline', '/');
+    listeners.window.message({
+      source: fakeFramePrimary.contentWindow,
+      origin: 'null',
+      data: { type: 'ob-review-route', path: '/', variantId: 'inline' },
+    });
+    assert.ok(fakeFramePrimary.src.includes('/__review/render/demo-app/inline'));
+    posted.length = 0;
+    loadFrame('primary', 'dir', '/', { replace: true });
+    assert.equal(posted.length, 0);
+    assert.ok(fakeFramePrimary.src.includes('__rev_target=demo-app%3Adir'));
 
     assert.equal(sanitizeRoutePath('//evil.com/phish'), '/');
     assert.equal(sanitizeRoutePath('//127.0.0.1:19433/__review'), '/');

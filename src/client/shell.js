@@ -115,6 +115,8 @@ let suppressHistoryPushUntil = 0;
 const frameReady = { primary: false, compare: false };
 const expectedReplace = { primary: null, compare: null };
 const loadedVariant = { primary: null, compare: null };
+const pendingBridgeNav = { primary: null, compare: null };
+let bridgeNavSeq = 0;
 
 // Checklist state
 const checklistState = (BOOT.checklist || []).map((item) => ({
@@ -280,9 +282,30 @@ function updateRouteDisplay(clean) {
   }
 }
 
+function cancelPendingBridgeNav(slot) {
+  const pending = pendingBridgeNav[slot];
+  if (pending) {
+    clearTimeout(pending.timer);
+    pendingBridgeNav[slot] = null;
+  }
+}
+
+function scheduleBridgeFallback(slot, onTimeout) {
+  cancelPendingBridgeNav(slot);
+  const requestId = `nav-${slot}-${++bridgeNavSeq}`;
+  const timer = setTimeout(() => {
+    if (pendingBridgeNav[slot]?.requestId !== requestId) return;
+    pendingBridgeNav[slot] = null;
+    onTimeout();
+  }, 250);
+  pendingBridgeNav[slot] = { requestId, timer };
+  return requestId;
+}
+
 function loadFrame(slot, variantId, routePath = '/', { replace = false } = {}) {
   const v = getVariant(variantId);
   if (!v) return;
+  cancelPendingBridgeNav(slot);
   const prev = loadedVariant[slot];
   const iframe = slot === 'compare' ? frameCompare : framePrimary;
   const labelEl = slot === 'compare' ? compareLabelEl : primaryLabelEl;
@@ -298,18 +321,41 @@ function loadFrame(slot, variantId, routePath = '/', { replace = false } = {}) {
     !isSandboxedVariant(prev) &&
     !isSandboxedVariant(v);
   loadedVariant[slot] = v;
+  frameReady[slot] = false;
   if (canReplaceViaBridge) {
     expectedReplace[slot] = routePath;
+    const requestId = scheduleBridgeFallback(slot, () => {
+      iframe.src = nextUrl;
+    });
     try {
-      iframe.contentWindow.postMessage({ type: 'ob-review-nav-replace', url: nextUrl }, slotOrigin(slot));
+      iframe.contentWindow.postMessage({ type: 'ob-review-nav-replace', url: nextUrl, requestId }, slotOrigin(slot));
       return;
     } catch (_) {
+      cancelPendingBridgeNav(slot);
       expectedReplace[slot] = null;
     }
   }
-  frameReady[slot] = false;
   if (replace) expectedReplace[slot] = routePath;
   iframe.src = nextUrl;
+}
+
+function reloadFrame(slot, variantId) {
+  const iframe = slot === 'compare' ? frameCompare : framePrimary;
+  const loader = slot === 'compare' ? compareLoader : primaryLoader;
+  if (frameReady[slot] && iframe.contentWindow) {
+    loader.classList.add('loading');
+    frameReady[slot] = false;
+    const requestId = scheduleBridgeFallback(slot, () => {
+      loadFrame(slot, variantId, currentRoute);
+    });
+    try {
+      iframe.contentWindow.postMessage({ type: 'ob-review-reload', requestId }, framePostOrigin(slot));
+      return;
+    } catch (_) {
+      cancelPendingBridgeNav(slot);
+    }
+  }
+  loadFrame(slot, variantId, currentRoute);
 }
 
 function broadcastRecordingState() {
@@ -547,16 +593,8 @@ function initHeader() {
   });
 
   navReloadBtn.addEventListener('click', () => {
-    primaryLoader.classList.add('loading');
-    try { framePrimary.contentWindow?.postMessage({ type: 'ob-review-reload' }, framePostOrigin('primary')); } catch (_) {
-      loadFrame('primary', activeVariantId, currentRoute, { replace: true });
-    }
-    if (compareOn) {
-      compareLoader.classList.add('loading');
-      try { frameCompare.contentWindow?.postMessage({ type: 'ob-review-reload' }, framePostOrigin('compare')); } catch (_) {
-        loadFrame('compare', compareVariantId, currentRoute, { replace: true });
-      }
-    }
+    reloadFrame('primary', activeVariantId);
+    if (compareOn) reloadFrame('compare', compareVariantId);
   });
 
   checklistBtn.addEventListener('click', () => {
@@ -572,13 +610,11 @@ function initHeader() {
 }
 
 framePrimary.addEventListener('load', () => {
-  frameReady.primary = true;
   primaryLoader.classList.remove('loading');
   broadcastRecordingState();
 });
 
 frameCompare.addEventListener('load', () => {
-  frameReady.compare = true;
   compareLoader.classList.remove('loading');
   broadcastRecordingState();
 });
@@ -600,7 +636,12 @@ window.addEventListener('message', (ev) => {
   if (!msg || typeof msg !== 'object') return;
   const trustedSlot = fromCompare ? 'compare' : 'primary';
 
-  if (msg.type === 'ob-review-route') {
+  if (msg.type === 'ob-review-ack') {
+    if (msg.requestId && pendingBridgeNav[trustedSlot]?.requestId === msg.requestId) {
+      cancelPendingBridgeNav(trustedSlot);
+    }
+  } else if (msg.type === 'ob-review-route') {
+    cancelPendingBridgeNav(trustedSlot);
     const clean = sanitizeRoutePath(msg.path);
     const slot = trustedSlot;
     frameReady[slot] = true;
