@@ -304,6 +304,14 @@ export function createReviewStudioServer(options = {}) {
   // Derive CSRF token deterministically from persistent apiToken so server restarts never break pending retries
   const csrfToken = crypto.createHmac('sha256', apiToken).update('review-studio-csrf-v1').digest('hex');
 
+  function signPreviewTarget(slotName, slug, variantId) {
+    return crypto
+      .createHmac('sha256', apiToken)
+      .update(`review-studio-preview-v1:${slotName}:${slug}:${variantId}`)
+      .digest('hex')
+      .slice(0, 32);
+  }
+
   const extraAllowedHosts = new Set(
     [
       ...(Array.isArray(options.allowedHosts) ? options.allowedHosts : []),
@@ -464,16 +472,37 @@ export function createReviewStudioServer(options = {}) {
       return `${cookieName}=${encodeURIComponent(`${resolved.slug}:${resolved.variant.id}`)}; Path=/; HttpOnly; SameSite=Lax${secureAttr}`;
     }
 
+    function isAuthorizedTarget(c, slug, variantId) {
+      const qSig = new URL(c.req.url).searchParams.get('__rev_sig') || '';
+      if (qSig && constantTimeEq(qSig, signPreviewTarget(slot, slug, variantId))) {
+        return { authorized: true, viaSig: true };
+      }
+      const cookies = parseCookies(c.req.header('cookie'));
+      if (cookies[cookieName] === `${slug}:${variantId}`) {
+        return { authorized: true, viaSig: false };
+      }
+      return { authorized: false, viaSig: false };
+    }
+
+    const DIRECT_RENDER_KINDS = new Set(['file', 'html', 'markdown']);
+
     const handleDirectRender = async (c, subPath = '') => {
-      const resolved = store.resolveVariantExact(c.req.param('slug'), c.req.param('variantId'));
-      if (!resolved) return c.text('Preview variant not found', 404);
-      const effSlot = c.req.query('slot') === 'compare' ? 'compare' : slot;
+      const slug = c.req.param('slug');
+      const variantId = c.req.param('variantId');
+      const auth = isAuthorizedTarget(c, slug, variantId);
+      if (!auth.authorized) {
+        return c.text('Forbidden: preview target authorization required', 403);
+      }
+      const resolved = store.resolveVariantExact(slug, variantId);
+      if (!resolved || !DIRECT_RENDER_KINDS.has(resolved.variant.kind)) {
+        return c.text('Preview variant not found', 404);
+      }
       return renderVariantResponse({
         c,
         resolved,
-        slot: effSlot,
+        slot,
         shellOrigin: deriveShellOriginForPreview(c),
-        setCookie: subPath ? null : makePreviewCookie(c, resolved),
+        setCookie: !subPath && auth.viaSig ? makePreviewCookie(c, resolved) : null,
         allowRemote,
         hooks,
         subPath,
@@ -482,16 +511,18 @@ export function createReviewStudioServer(options = {}) {
     };
 
     pApp.get('/__review/render/:slug/:variantId', (c) => {
-      const resolved = store.resolveVariantExact(c.req.param('slug'), c.req.param('variantId'));
-      if (resolved?.variant?.kind === 'file' && /\.html?$/i.test(resolved.variant.file || '')) {
+      const slug = c.req.param('slug');
+      const variantId = c.req.param('variantId');
+      const auth = isAuthorizedTarget(c, slug, variantId);
+      if (!auth.authorized) {
+        return c.text('Forbidden: preview target authorization required', 403);
+      }
+      const resolved = store.resolveVariantExact(slug, variantId);
+      if (resolved && resolved.variant.kind === 'file' && /\.html?$/i.test(resolved.variant.file || '')) {
         const u = new URL(c.req.url);
-        return new Response(null, {
-          status: 302,
-          headers: {
-            Location: `${u.pathname}/${u.search}`,
-            'Set-Cookie': makePreviewCookie(c, resolved),
-          },
-        });
+        const headers = new Headers({ Location: `${u.pathname}/${u.search}` });
+        if (auth.viaSig) headers.set('Set-Cookie', makePreviewCookie(c, resolved));
+        return new Response(null, { status: 302, headers });
       }
       return handleDirectRender(c, '');
     });
@@ -526,10 +557,20 @@ export function createReviewStudioServer(options = {}) {
       }
 
       if (!slug || !variantId) return c.text('No preview target selected', 404);
+
+      let viaSig = false;
+      if (hadQueryTarget) {
+        const auth = isAuthorizedTarget(c, slug, variantId);
+        if (!auth.authorized) {
+          return c.text('Forbidden: preview target authorization required', 403);
+        }
+        viaSig = auth.viaSig;
+      }
+
       const resolved = store.resolveVariantExact(slug, variantId);
       if (!resolved) return c.text('Preview target not found', 404);
 
-      const setCookie = hadQueryTarget ? makePreviewCookie(c, resolved) : null;
+      const setCookie = viaSig ? makePreviewCookie(c, resolved) : null;
 
       return renderVariantResponse({
         c,
@@ -868,6 +909,8 @@ export function createReviewStudioServer(options = {}) {
         baseline: Boolean(v.baseline || v.id === 'live'),
         kind: v.kind,
         initialPath: v.initialPath || '/',
+        primarySig: signPreviewTarget('primary', slug, v.id),
+        compareSig: signPreviewTarget('compare', slug, v.id),
       })),
       previewOrigin,
       compareOrigin,
@@ -905,6 +948,7 @@ export function createReviewStudioServer(options = {}) {
     hooks,
     apiToken,
     csrfToken,
+    signPreviewTarget,
     config: { dataDir, host, port, previewPort, comparePort, previewHttpsPort, compareHttpsPort, allowRemote },
     async flushHooks() {
       await Promise.allSettled([...pendingPostTasks]);

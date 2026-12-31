@@ -208,11 +208,13 @@ function sanitizeRoutePath(rawPath) {
 function buildFrameUrl(variant, slot, routePath = '/') {
   const cleanRoute = sanitizeRoutePath(routePath);
   const baseOrigin = slotOrigin(slot);
+  const sig = slot === 'compare' ? variant.compareSig : variant.primarySig;
   if (variant.kind === 'file' || variant.kind === 'html' || variant.kind === 'markdown') {
     const suffix = variant.kind === 'file' ? '/' : '';
     const u = new URL(`/__review/render/${encodeURIComponent(BOOT.slug)}/${encodeURIComponent(variant.id)}${suffix}`, baseOrigin);
     u.searchParams.set('slot', slot);
     u.searchParams.set('__rev_target', `${BOOT.slug}:${variant.id}`);
+    if (sig) u.searchParams.set('__rev_sig', sig);
     return u.toString();
   }
   const expectedOrigin = new URL(baseOrigin).origin;
@@ -220,9 +222,11 @@ function buildFrameUrl(variant, slot, routePath = '/') {
   if (u.origin !== expectedOrigin) {
     const fallback = new URL('/', expectedOrigin);
     fallback.searchParams.set('__rev_target', `${BOOT.slug}:${variant.id}`);
+    if (sig) fallback.searchParams.set('__rev_sig', sig);
     return fallback.toString();
   }
   u.searchParams.set('__rev_target', `${BOOT.slug}:${variant.id}`);
+  if (sig) u.searchParams.set('__rev_sig', sig);
   return u.toString();
 }
 

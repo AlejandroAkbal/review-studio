@@ -268,9 +268,22 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
     const jsAsset = await fetch(`${primaryUrl}/__review/assets/shell.js`);
     assert.equal(jsAsset.status, 200);
 
+    const sig = (slot, slug, vid) => encodeURIComponent(studio.signPreviewTarget(slot, slug, vid));
+
+    // Unsigned __rev_target and unsigned /__review/render requests are rejected with 403
+    const unsignedProxy = await fetch(`${previewUrl}/hello?__rev_target=demo-app:local`);
+    assert.equal(unsignedProxy.status, 403);
+    assert.equal(unsignedProxy.headers.get('set-cookie'), null);
+    const unsignedDirect = await fetch(`${previewUrl}/__review/render/demo-app/doc`);
+    assert.equal(unsignedDirect.status, 403);
+    const proxyDirect = await fetch(`${previewUrl}/__review/render/demo-app/local?__rev_sig=${sig('primary', 'demo-app', 'local')}`);
+    assert.equal(proxyDirect.status, 404);
+
     // Preview server injects exact server-derived shellOrigin even if __rev_shell is forged
     // and sets HttpOnly (+ Secure over HTTPS) cookie with resolved slug:variant
-    const proxyRes = await fetch(`${previewUrl}/hello?__rev_target=demo-app:local&__rev_shell=https://evil.test`);
+    const proxyRes = await fetch(
+      `${previewUrl}/hello?__rev_target=demo-app:local&__rev_sig=${sig('primary', 'demo-app', 'local')}&__rev_shell=https://evil.test`,
+    );
     assert.equal(proxyRes.status, 200);
     assert.equal(proxyRes.headers.get('x-frame-options'), null);
     const setCookie = proxyRes.headers.get('set-cookie') || '';
@@ -278,19 +291,21 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
     assert.ok(setCookie.includes('rs_rev_primary=demo-app%3Alocal'));
     assert.ok(!setCookie.includes('Secure'));
 
-    const httpsProxyRes = await fetch(`${previewUrl}/hello?__rev_target=demo-app:local`, {
-      headers: { 'X-Forwarded-Proto': 'https, http' },
-    });
+    const httpsProxyRes = await fetch(
+      `${previewUrl}/hello?__rev_target=demo-app:local&__rev_sig=${sig('primary', 'demo-app', 'local')}`,
+      { headers: { 'X-Forwarded-Proto': 'https, http' } },
+    );
     assert.equal(httpsProxyRes.status, 200);
     assert.ok((httpsProxyRes.headers.get('set-cookie') || '').includes('Secure'));
 
     // X-Forwarded-Proto uses only the first hop (http, https -> http)
-    const mixedProtoRes = await fetch(`${previewUrl}/hello?__rev_target=demo-app:local`, {
-      headers: { 'X-Forwarded-Proto': 'http, https' },
-    });
+    const mixedProtoRes = await fetch(
+      `${previewUrl}/hello?__rev_target=demo-app:local&__rev_sig=${sig('primary', 'demo-app', 'local')}`,
+      { headers: { 'X-Forwarded-Proto': 'http, https' } },
+    );
     assert.ok(!(mixedProtoRes.headers.get('set-cookie') || '').includes('Secure'));
 
-    // Encoded /__review/render/:slug/:variantId/* serves sibling assets for HTML files
+    // Encoded /__review/render/:slug/:variantId/* serves sibling assets for HTML files when authorized
     const htmlDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-sib-'));
     try {
       fs.writeFileSync(path.join(htmlDir, 'page.html'), '<!doctype html><html><body><link rel="stylesheet" href="app.css"></body></html>');
@@ -306,7 +321,16 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
           variants: [{ id: 'v1.0', label: 'File', file: path.join(htmlDir, 'page.html') }],
         }),
       });
-      const sibRes = await fetch(`${previewUrl}/__review/render/file%2Ev1/v1%2E0/app.css`);
+      const sibUnauth = await fetch(`${previewUrl}/__review/render/file%2Ev1/v1%2E0/app.css`);
+      assert.equal(sibUnauth.status, 403);
+      const pageRes = await fetch(
+        `${previewUrl}/__review/render/file%2Ev1/v1%2E0/?__rev_sig=${sig('primary', 'file.v1', 'v1.0')}`,
+      );
+      assert.equal(pageRes.status, 200);
+      const fileCookie = (pageRes.headers.get('set-cookie') || '').split(';')[0];
+      const sibRes = await fetch(`${previewUrl}/__review/render/file%2Ev1/v1%2E0/app.css`, {
+        headers: { Cookie: fileCookie },
+      });
       assert.equal(sibRes.status, 200);
       assert.ok((await sibRes.text()).includes('color: green'));
     } finally {
@@ -318,29 +342,44 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
     assert.ok(!proxyHtml.includes('evil.test'));
 
     // Relative redirect resolves against /sub/redirect -> /sub/next
-    const redirRes = await fetch(`${previewUrl}/sub/redirect?__rev_target=demo-app:local`, { redirect: 'manual' });
+    const redirRes = await fetch(
+      `${previewUrl}/sub/redirect?__rev_target=demo-app:local&__rev_sig=${sig('primary', 'demo-app', 'local')}`,
+      { redirect: 'manual' },
+    );
     assert.equal(redirRes.status, 302);
     assert.equal(redirRes.headers.get('location'), '/sub/next');
 
-    // Compare proxy is independent
-    const cmpRes = await fetch(`${compareUrl}/hello?__rev_target=demo-app:local`);
+    // Compare proxy is independent and rejects primary-slot signature
+    const crossSlot = await fetch(
+      `${compareUrl}/hello?__rev_target=demo-app:local&__rev_sig=${sig('primary', 'demo-app', 'local')}`,
+    );
+    assert.equal(crossSlot.status, 403);
+    const cmpRes = await fetch(
+      `${compareUrl}/hello?__rev_target=demo-app:local&__rev_sig=${sig('compare', 'demo-app', 'local')}`,
+    );
     assert.equal(cmpRes.status, 200);
     assert.ok((await cmpRes.text()).includes('"slot":"compare"'));
 
     // Markdown variant renders on preview origin and binds its own preview cookie; unknown variant returns 404
-    const mdRes = await fetch(`${previewUrl}/__review/render/demo-app/doc`);
+    const mdRes = await fetch(
+      `${previewUrl}/__review/render/demo-app/doc?__rev_sig=${sig('primary', 'demo-app', 'doc')}`,
+    );
     assert.equal(mdRes.status, 200);
     assert.ok((mdRes.headers.get('set-cookie') || '').includes('rs_rev_primary=demo-app%3Adoc'));
     assert.ok((mdRes.headers.get('set-cookie') || '').includes('HttpOnly'));
     assert.ok((await mdRes.text()).includes('<h1>Hello</h1>'));
-    const missingVar = await fetch(`${previewUrl}/__review/render/demo-app/does-not-exist`);
+    const missingVarUnauth = await fetch(`${previewUrl}/__review/render/demo-app/does-not-exist`);
+    assert.equal(missingVarUnauth.status, 403);
+    const missingVar = await fetch(
+      `${previewUrl}/__review/render/demo-app/does-not-exist?__rev_sig=${sig('primary', 'demo-app', 'does-not-exist')}`,
+    );
     assert.equal(missingVar.status, 404);
 
     // Cookieless / unbound request on preview origin must return 404 instead of falling back to the default target
     const unboundRes = await fetch(`${previewUrl}/secret`);
     assert.equal(unboundRes.status, 404);
 
-    // Direct-rendered HTML file binds cookie so subsequent requests stay on that variant and never leak the default target
+    // Direct-rendered HTML file binds cookie and blocks switching to sibling/default variants via ?__rev_target=
     const leakDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-direct-iso-'));
     try {
       const invoicePath = path.join(leakDir, 'invoice.html');
@@ -353,14 +392,20 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
         },
         body: JSON.stringify({
           slug: 'untrusted-html',
-          variants: [{ id: 'email', label: 'Email', file: invoicePath }],
+          variants: [
+            { id: 'email', label: 'Email', file: invoicePath },
+            { id: 'baseline', label: 'Baseline', url: `http://127.0.0.1:${upstream.port}`, headers: { 'X-Secret': 'abc' } },
+          ],
         }),
       });
-      const redirHtml = await fetch(`${previewUrl}/__review/render/untrusted-html/email`, { redirect: 'manual' });
+      const emailSig = sig('primary', 'untrusted-html', 'email');
+      const redirHtml = await fetch(`${previewUrl}/__review/render/untrusted-html/email?__rev_sig=${emailSig}`, { redirect: 'manual' });
       assert.equal(redirHtml.status, 302);
       assert.ok((redirHtml.headers.get('set-cookie') || '').includes('rs_rev_primary=untrusted-html%3Aemail'));
 
-      const directHtml = await fetch(`${previewUrl}/__review/render/untrusted-html/email/?slot=primary&__rev_target=untrusted-html:email`);
+      const directHtml = await fetch(
+        `${previewUrl}/__review/render/untrusted-html/email/?slot=primary&__rev_target=untrusted-html:email&__rev_sig=${emailSig}`,
+      );
       assert.equal(directHtml.status, 200);
       const boundCookie = (directHtml.headers.get('set-cookie') || '').split(';')[0];
       assert.equal(boundCookie, 'rs_rev_primary=untrusted-html%3Aemail');
@@ -370,21 +415,41 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
       const followUpText = await followUp.text();
       assert.ok(followUpText.includes('Invoice'));
       assert.ok(!followUpText.includes('Upstream /secret'));
+
+      // Attempting to switch to sibling baseline via ?__rev_target= (with cookie, without cookie, or with email's sig) is blocked (403)
+      const switchWithCookie = await fetch(`${previewUrl}/secret?__rev_target=untrusted-html:baseline`, {
+        headers: { Cookie: boundCookie },
+      });
+      assert.equal(switchWithCookie.status, 403);
+      assert.equal(switchWithCookie.headers.get('set-cookie'), null);
+
+      const switchReplaySig = await fetch(
+        `${previewUrl}/secret?__rev_target=untrusted-html:baseline&__rev_sig=${emailSig}`,
+        { headers: { Cookie: boundCookie } },
+      );
+      assert.equal(switchReplaySig.status, 403);
+      assert.equal(switchReplaySig.headers.get('set-cookie'), null);
+
+      const switchNoCookie = await fetch(`${previewUrl}/secret?__rev_target=untrusted-html:baseline`);
+      assert.equal(switchNoCookie.status, 403);
+      assert.equal(switchNoCookie.headers.get('set-cookie'), null);
     } finally {
       fs.rmSync(leakDir, { recursive: true, force: true });
     }
 
     // Static dir serves index.html and blocks .env
-    const dirOk = await fetch(`${previewUrl}/?__rev_target=demo-app:dirv`);
+    const dirSig = sig('primary', 'demo-app', 'dirv');
+    const dirOk = await fetch(`${previewUrl}/?__rev_target=demo-app:dirv&__rev_sig=${dirSig}`);
     assert.equal(dirOk.status, 200);
     assert.ok((await dirOk.text()).includes('Static Dir'));
-    const dirDot = await fetch(`${previewUrl}/.env?__rev_target=demo-app:dirv`);
+    const dirDot = await fetch(`${previewUrl}/.env?__rev_target=demo-app:dirv&__rev_sig=${dirSig}`);
     assert.equal(dirDot.status, 403);
 
     // Service worker registration on preview origin is blocked (403)
-    const swRes = await fetch(`${previewUrl}/sw.js?__rev_target=demo-app:local`, {
-      headers: { 'Service-Worker': 'script' },
-    });
+    const swRes = await fetch(
+      `${previewUrl}/sw.js?__rev_target=demo-app:local&__rev_sig=${sig('primary', 'demo-app', 'local')}`,
+      { headers: { 'Service-Worker': 'script' } },
+    );
     assert.equal(swRes.status, 403);
 
     // Proxied assets force Cache-Control: no-store
@@ -540,9 +605,10 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
     assert.equal(new URL(safeUrl2).origin, 'http://127.0.0.1:19434');
     assert.equal(new URL(safeUrl2).pathname, '/');
 
-    const directUrl = new URL(buildFrameUrl({ id: 'email', kind: 'file' }, 'primary', '/'));
+    const directUrl = new URL(buildFrameUrl({ id: 'email', kind: 'file', primarySig: 'sig-123' }, 'primary', '/'));
     assert.equal(directUrl.pathname, '/__review/render/demo-app/email/');
     assert.equal(directUrl.searchParams.get('__rev_target'), 'demo-app:email');
+    assert.equal(directUrl.searchParams.get('__rev_sig'), 'sig-123');
 
     // Non-PNG data URLs and http URLs must never instantiate/load an Image in drawSnapToCanvas
     imageLoaded = false;
@@ -586,7 +652,8 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
       });
       assert.equal(shellRes.status, 200);
 
-      const previewRes = await s.previewApp.request('http://127.0.0.1:19434/__review/render/t/v', {
+      const previewSig = encodeURIComponent(s.signPreviewTarget('primary', 't', 'v'));
+      const previewRes = await s.previewApp.request(`http://127.0.0.1:19434/__review/render/t/v?__rev_sig=${previewSig}`, {
         headers: { Host: 'localhost:8443', 'X-Forwarded-Proto': 'https' },
       });
       assert.equal(previewRes.status, 200);
@@ -596,7 +663,7 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
       await s.app.request('http://127.0.0.1:19433/__review/p/t', {
         headers: { Host: 'localhost:443', 'X-Forwarded-Proto': 'https' },
       });
-      const defaultRes = await s.previewApp.request('http://127.0.0.1:19434/__review/render/t/v', {
+      const defaultRes = await s.previewApp.request(`http://127.0.0.1:19434/__review/render/t/v?__rev_sig=${previewSig}`, {
         headers: { Host: 'localhost:8443', 'X-Forwarded-Proto': 'https' },
       });
       assert.ok((await defaultRes.text()).includes('"shellOrigin":"https://localhost"'));
@@ -610,7 +677,8 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
           targets: { t: { title: 'T', variants: [{ id: 'v', label: 'V', html: '<p>hi</p>' }] } },
         },
       });
-      const expRes = await explicit.previewApp.request('http://127.0.0.1:19434/__review/render/t/v', {
+      const expSig = encodeURIComponent(explicit.signPreviewTarget('primary', 't', 'v'));
+      const expRes = await explicit.previewApp.request(`http://127.0.0.1:19434/__review/render/t/v?__rev_sig=${expSig}`, {
         headers: { Host: 'localhost:8443', 'X-Forwarded-Proto': 'https' },
       });
       assert.ok((await expRes.text()).includes('"shellOrigin":"https://localhost:9443"'));

@@ -32,7 +32,7 @@ describe('renderer, URL safety & MIME/range helpers', () => {
     assert.equal(safe.pathname, '/169.254.169.254/latest/meta-data/');
     assert.equal(safe.search, '?x=1');
 
-    const vite = buildSafeUpstreamUrl(base, '/src/App.svelte', '?svelte&type=style&lang.css&__rev_target=a:b');
+    const vite = buildSafeUpstreamUrl(base, '/src/App.svelte', '?svelte&type=style&lang.css&__rev_target=a:b&__rev_sig=deadbeef');
     assert.equal(vite.search, '?svelte&type=style&lang.css');
   });
 

@@ -132,7 +132,7 @@ export function stripRevQueryParams(rawSearch) {
   const body = rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch;
   const kept = body
     .split('&')
-    .filter((part) => part !== '' && !/^__rev_(target|shell)(=|$)/.test(part));
+    .filter((part) => part !== '' && !/^__rev_(target|shell|sig)(=|$)/.test(part));
   return kept.length ? `?${kept.join('&')}` : '';
 }
 

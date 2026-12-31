@@ -44,6 +44,7 @@ if (!window.__RS_BRIDGE_LOADED__) {
     const u = new URL(window.location.href);
     u.searchParams.delete('__rev_target');
     u.searchParams.delete('__rev_shell');
+    u.searchParams.delete('__rev_sig');
     return u.pathname + u.search + u.hash;
   }
 
