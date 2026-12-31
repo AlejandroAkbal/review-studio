@@ -114,6 +114,7 @@ let routeIndex = 0;
 let suppressHistoryPushUntil = 0;
 const frameReady = { primary: false, compare: false };
 const expectedReplace = { primary: null, compare: null };
+const loadedVariant = { primary: null, compare: null };
 
 // Checklist state
 const checklistState = (BOOT.checklist || []).map((item) => ({
@@ -192,9 +193,14 @@ function isSandboxedVariant(v) {
   return Boolean(v && (v.kind === 'file' || v.kind === 'html' || v.kind === 'markdown'));
 }
 
+function isSlotSandboxed(slot) {
+  const loaded = loadedVariant[slot];
+  const selected = getVariant(slot === 'compare' ? compareVariantId : activeVariantId);
+  return isSandboxedVariant(loaded || selected);
+}
+
 function framePostOrigin(slot) {
-  const v = getVariant(slot === 'compare' ? compareVariantId : activeVariantId);
-  return isSandboxedVariant(v) ? '*' : slotOrigin(slot);
+  return isSlotSandboxed(slot) ? '*' : slotOrigin(slot);
 }
 
 function sanitizeRoutePath(rawPath) {
@@ -277,21 +283,31 @@ function updateRouteDisplay(clean) {
 function loadFrame(slot, variantId, routePath = '/', { replace = false } = {}) {
   const v = getVariant(variantId);
   if (!v) return;
+  const prev = loadedVariant[slot];
   const iframe = slot === 'compare' ? frameCompare : framePrimary;
   const labelEl = slot === 'compare' ? compareLabelEl : primaryLabelEl;
   const loader = slot === 'compare' ? compareLoader : primaryLoader;
   labelEl.textContent = v.label;
   loader.classList.add('loading');
   const nextUrl = buildFrameUrl(v, slot, routePath);
-  if (replace && frameReady[slot] && iframe.contentWindow && !isSandboxedVariant(v)) {
+  const canReplaceViaBridge =
+    replace &&
+    frameReady[slot] &&
+    iframe.contentWindow &&
+    prev &&
+    !isSandboxedVariant(prev) &&
+    !isSandboxedVariant(v);
+  loadedVariant[slot] = v;
+  if (canReplaceViaBridge) {
     expectedReplace[slot] = routePath;
     try {
-      iframe.contentWindow.postMessage({ type: 'ob-review-nav-replace', url: nextUrl }, framePostOrigin(slot));
+      iframe.contentWindow.postMessage({ type: 'ob-review-nav-replace', url: nextUrl }, slotOrigin(slot));
       return;
     } catch (_) {
       expectedReplace[slot] = null;
     }
   }
+  frameReady[slot] = false;
   if (replace) expectedReplace[slot] = routePath;
   iframe.src = nextUrl;
 }
@@ -570,8 +586,8 @@ frameCompare.addEventListener('load', () => {
 const pendingCaptures = new Map();
 
 window.addEventListener('message', (ev) => {
-  const primarySandboxed = isSandboxedVariant(getVariant(activeVariantId));
-  const compareSandboxed = isSandboxedVariant(getVariant(compareVariantId));
+  const primarySandboxed = isSlotSandboxed('primary');
+  const compareSandboxed = isSlotSandboxed('compare');
   const fromPrimary =
     ev.source === framePrimary.contentWindow &&
     (ev.origin === slotOrigin('primary') || (primarySandboxed && ev.origin === 'null'));

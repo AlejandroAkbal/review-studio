@@ -593,11 +593,18 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
 
     // Extract and run the real helper functions from shell.js in a clean VM context
     const fnBlock = [
+      src.match(/function isSandboxedVariant[\s\S]*?\n\}/)?.[0],
       src.match(/function sanitizeRoutePath[\s\S]*?\n\}/)?.[0],
       src.match(/function buildFrameUrl[\s\S]*?\n\}/)?.[0],
+      src.match(/function loadFrame[\s\S]*?\n\}/)?.[0],
       src.match(/function drawSnapToCanvas[\s\S]*?\n\}/)?.[0],
     ].join('\n');
-    assert.ok(fnBlock.includes('sanitizeRoutePath') && fnBlock.includes('buildFrameUrl') && fnBlock.includes('drawSnapToCanvas'));
+    assert.ok(
+      fnBlock.includes('sanitizeRoutePath') &&
+        fnBlock.includes('buildFrameUrl') &&
+        fnBlock.includes('loadFrame') &&
+        fnBlock.includes('drawSnapToCanvas'),
+    );
 
     let imageLoaded = false;
     class FakeImage {
@@ -610,14 +617,54 @@ describe('Review Studio HTTP E2E & Security Isolation', () => {
         return this._src;
       }
     }
+    const posted = [];
+    const fakeFramePrimary = {
+      src: '',
+      contentWindow: { postMessage: (msg, origin) => posted.push({ slot: 'primary', msg, origin }) },
+    };
+    const fakeFrameCompare = {
+      src: '',
+      contentWindow: { postMessage: (msg, origin) => posted.push({ slot: 'compare', msg, origin }) },
+    };
+    const variants = [
+      { id: 'inline', label: 'Inline', kind: 'html', baseline: true, primarySig: 'sig-inline-p', compareSig: 'sig-inline-c' },
+      { id: 'dir', label: 'Directory', kind: 'dir', primarySig: 'sig-dir-p', compareSig: 'sig-dir-c' },
+      { id: 'proxy', label: 'Proxy', kind: 'proxy', primarySig: 'sig-proxy-p', compareSig: 'sig-proxy-c' },
+    ];
     const sandbox = {
       URL,
       Image: FakeImage,
-      BOOT: { slug: 'demo-app', previewOrigin: 'http://127.0.0.1:19434', compareOrigin: 'http://127.0.0.1:19436' },
+      BOOT: { slug: 'demo-app', variants, previewOrigin: 'http://127.0.0.1:19434', compareOrigin: 'http://127.0.0.1:19436' },
       slotOrigin: (slot) => (slot === 'compare' ? 'http://127.0.0.1:19436' : 'http://127.0.0.1:19434'),
+      getVariant: (id) => variants.find((v) => v.id === id) || variants[0],
+      framePrimary: fakeFramePrimary,
+      frameCompare: fakeFrameCompare,
+      primaryLabelEl: { textContent: '' },
+      compareLabelEl: { textContent: '' },
+      primaryLoader: { classList: { add() {}, remove() {} } },
+      compareLoader: { classList: { add() {}, remove() {} } },
+      frameReady: { primary: false, compare: false },
+      expectedReplace: { primary: null, compare: null },
+      loadedVariant: { primary: null, compare: null },
     };
-    vm.runInNewContext(`${fnBlock}; this.exports = { sanitizeRoutePath, buildFrameUrl, drawSnapToCanvas };`, sandbox);
-    const { sanitizeRoutePath, buildFrameUrl, drawSnapToCanvas } = sandbox.exports;
+    vm.runInNewContext(`${fnBlock}; this.exports = { sanitizeRoutePath, buildFrameUrl, loadFrame, drawSnapToCanvas };`, sandbox);
+    const { sanitizeRoutePath, buildFrameUrl, loadFrame, drawSnapToCanvas } = sandbox.exports;
+
+    // Switching out of a sandboxed inline HTML frame to a directory variant must set iframe.src directly (not postMessage)
+    loadFrame('primary', 'inline', '/');
+    sandbox.frameReady.primary = true;
+    assert.ok(fakeFramePrimary.src.includes('/__review/render/demo-app/inline'));
+    posted.length = 0;
+    loadFrame('primary', 'dir', '/', { replace: true });
+    assert.equal(posted.length, 0);
+    assert.ok(fakeFramePrimary.src.includes('__rev_target=demo-app%3Adir'));
+
+    // Switching between two compatible non-sandboxed frames still uses bridge nav-replace
+    sandbox.frameReady.primary = true;
+    loadFrame('primary', 'proxy', '/about', { replace: true });
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0].msg.type, 'ob-review-nav-replace');
+    assert.equal(posted[0].origin, 'http://127.0.0.1:19434');
 
     assert.equal(sanitizeRoutePath('//evil.com/phish'), '/');
     assert.equal(sanitizeRoutePath('//127.0.0.1:19433/__review'), '/');
