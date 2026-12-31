@@ -56,6 +56,8 @@ describe('Review Studio MCP server', () => {
       const saved = reviews.saveReview({
         previewSlug: 'copy-test',
         durationSec: 6,
+        audioExt: 'wav',
+        audioBase64: Buffer.from('RIFF0000WAVEfmt ').toString('base64'),
         events: [{ kind: 'note', t: 1.5, text: 'Tighten headline' }],
         drawings: [{ t: 2, variant: 'Draft', route: '/', width: 393, scrollY: 0, pngBase64: TINY_PNG_B64 }],
       });
@@ -72,6 +74,27 @@ describe('Review Studio MCP server', () => {
       });
       assert.equal(artifact.content[0].type, 'image');
       assert.equal(artifact.content[0].mimeType, 'image/png');
+
+      // JSON artifacts (e.g. timeline.json with charset MIME) must return inline JSON text, not binary metadata
+      const timelineArtifact = await client.callTool({
+        name: 'get_review_artifact',
+        arguments: { reviewId: saved.id, fileName: 'timeline.json' },
+      });
+      assert.equal(timelineArtifact.content[0].type, 'text');
+      const timelineJson = JSON.parse(timelineArtifact.content[0].text);
+      assert.equal(timelineJson.meta.id, saved.id);
+      assert.ok(Array.isArray(timelineJson.events));
+      assert.equal(timelineJson.note, undefined);
+
+      // Binary audio artifacts still return file path metadata
+      const audioArtifact = await client.callTool({
+        name: 'get_review_artifact',
+        arguments: { reviewId: saved.id, fileName: 'audio.wav' },
+      });
+      const audioMeta = JSON.parse(audioArtifact.content[0].text);
+      assert.equal(audioMeta.fileName, 'audio.wav');
+      assert.equal(audioMeta.mimeType, 'audio/wav');
+      assert.ok(audioMeta.path.endsWith('audio.wav'));
 
       const resolved = await client.callTool({
         name: 'resolve_review',

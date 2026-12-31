@@ -262,16 +262,17 @@ export function createReviewStudioMcpServer({
         return { isError: true, content: [{ type: 'text', text: `Artifact not found: ${reviewId}/${fileName}` }] };
       }
       const mime = mimeForPath(filePath);
-      if (mime.startsWith('image/') && mime !== 'image/svg+xml') {
+      const baseMime = mime.split(';')[0].trim().toLowerCase();
+      if (baseMime.startsWith('image/') && baseMime !== 'image/svg+xml') {
         const data = fs.readFileSync(filePath).toString('base64');
         return {
           content: [
-            { type: 'image', data, mimeType: mime },
+            { type: 'image', data, mimeType: baseMime },
             { type: 'text', text: `Loaded image artifact ${fileName} (${filePath})` },
           ],
         };
       }
-      if (mime.startsWith('text/') || mime === 'application/json' || mime === 'image/svg+xml') {
+      if (baseMime.startsWith('text/') || baseMime === 'application/json' || baseMime === 'image/svg+xml') {
         return { content: [{ type: 'text', text: fs.readFileSync(filePath, 'utf8') }] };
       }
       return jsonText({
