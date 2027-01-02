@@ -153,6 +153,28 @@ Environment variables passed via process env (never shell-interpolated):
 
 Load ESM plugins via `--plugin ./my-plugin.mjs` or save `<data-dir>/review-studio.config.mjs` to hook `onBeforeProxyResponse`, `transcribeAudio`, and `onReviewSaved` (see [`plugins/example-plugin.mjs`](./plugins/example-plugin.mjs)).
 
+`<data-dir>/webhook.json` can keep the flat webhook settings or route reviews by target slug and channel ID. Each route accepts `url` and optional `secret`, `secretPath`, `format`, and `eventType` fields. A slug route takes precedence over a channel route.
+
+```json
+{
+  "url": "https://example.invalid/reviews",
+  "bySlug": {
+    "marketing": {
+      "url": "https://example.invalid/marketing",
+      "format": "generic"
+    }
+  },
+  "byChannelId": {
+    "channel-123": {
+      "url": "https://example.invalid/channel",
+      "eventType": "review.received"
+    }
+  }
+}
+```
+
+`bySlug` matches the review slug. `byChannelId` matches `payload.channelId` or the target's `channelId`. Omitted route fields inherit the top-level defaults. Secrets inherit only when the route uses a matching default URL. A route with a different URL must provide its own secret or it is sent without an HMAC signature.
+
 ### 4. In-page bridge and HTTP API
 
 Any reviewed page or custom widget can emit structured events into the active timeline:
