@@ -7,6 +7,25 @@ import os from 'node:os';
 import path from 'node:path';
 import { HookRunner } from '../src/core/hooks.mjs';
 
+async function createWebhookServer() {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      requests.push({ path: req.url, headers: req.headers, body: Buffer.concat(chunks) });
+      res.writeHead(200);
+      res.end('ok');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    requests,
+    url: `http://127.0.0.1:${server.address().port}`,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
 describe('HookRunner webhook security & config resolution', () => {
   it('blocks metadata webhook URLs and 3xx redirects without following them, while allowing loopback', async () => {
     let redirectTargetHit = false;
@@ -139,6 +158,115 @@ describe('HookRunner webhook security & config resolution', () => {
       assert.ok(errors.some((line) => line.includes('failed to parse webhook config')));
     } finally {
       await new Promise((r) => srv.close(r));
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('routes bySlug before byChannelId and the flat webhook default', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-hooks-'));
+    const server = await createWebhookServer();
+    try {
+      const cfgPath = path.join(dir, 'webhook.json');
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          url: `${server.url}/default`,
+          secret: 'global-secret',
+          byChannelId: { 'channel-a': { url: `${server.url}/channel`, secret: 'channel-secret' } },
+          bySlug: { 'app-a': { url: `${server.url}/slug`, secret: 'slug-secret', format: 'openbot', eventType: 'slug.review' } },
+        }),
+      );
+
+      const runner = new HookRunner({ webhookConfigPath: cfgPath });
+      const result = await runner.deliverWebhook({ reviewId: 'slug-route', slug: 'app-a', channelId: 'channel-a' });
+
+      assert.equal(result.sent, true);
+      assert.equal(server.requests.length, 1);
+      assert.equal(server.requests[0].path, '/slug');
+      assert.equal(JSON.parse(server.requests[0].body).type, 'slug.review');
+    } finally {
+      await server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('routes byChannelId using the payload channelId', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-hooks-'));
+    const server = await createWebhookServer();
+    try {
+      const cfgPath = path.join(dir, 'webhook.json');
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          url: `${server.url}/default`,
+          byChannelId: { 'channel-b': { url: `${server.url}/channel` } },
+        }),
+      );
+
+      const runner = new HookRunner({ webhookConfigPath: cfgPath });
+      const result = await runner.deliverWebhook({ reviewId: 'channel-route', channelId: 'channel-b' });
+
+      assert.equal(result.sent, true);
+      assert.equal(server.requests.length, 1);
+      assert.equal(server.requests[0].path, '/channel');
+    } finally {
+      await server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps target.webhook above file routes', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-hooks-'));
+    const server = await createWebhookServer();
+    try {
+      const cfgPath = path.join(dir, 'webhook.json');
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          url: `${server.url}/default`,
+          bySlug: { 'app-c': { url: `${server.url}/slug` } },
+          byChannelId: { 'channel-c': { url: `${server.url}/channel` } },
+        }),
+      );
+
+      const runner = new HookRunner({ webhookConfigPath: cfgPath });
+      const result = await runner.deliverWebhook(
+        { reviewId: 'target-route', slug: 'app-c', channelId: 'channel-c' },
+        { webhook: { url: `${server.url}/target`, secret: 'target-secret' } },
+      );
+
+      assert.equal(result.sent, true);
+      assert.equal(server.requests.length, 1);
+      assert.equal(server.requests[0].path, '/target');
+    } finally {
+      await server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not reuse the flat secret for a route with a different URL', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-hooks-'));
+    const server = await createWebhookServer();
+    try {
+      const cfgPath = path.join(dir, 'webhook.json');
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          url: `${server.url}/default`,
+          secret: 'global-secret',
+          bySlug: { isolated: { url: `${server.url}/isolated` } },
+        }),
+      );
+
+      const runner = new HookRunner({ webhookConfigPath: cfgPath });
+      const result = await runner.deliverWebhook({ reviewId: 'secret-isolation', slug: 'isolated' });
+
+      assert.equal(result.sent, true);
+      assert.equal(server.requests.length, 1);
+      assert.equal(server.requests[0].path, '/isolated');
+      assert.equal(server.requests[0].headers['x-review-studio-signature'], undefined);
+    } finally {
+      await server.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -5,6 +5,10 @@ import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { validateUpstreamUrl, verifyUpstreamDns } from './config.mjs';
 
+function isObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value);
+}
+
 export class HookRunner {
   constructor({
     webhookConfigPath = null,
@@ -121,23 +125,63 @@ export class HookRunner {
     });
   }
 
-  _resolveWebhookConfig(target = null) {
+  _resolveWebhookConfig(target = null, payload = null) {
     let url = target?.webhook?.url || this.webhookUrl || '';
     let secretPath = target?.webhook?.secretPath || this.webhookSecretPath || '';
     let secret = target?.webhook?.secret || this.webhookSecret || '';
     let format = target?.webhook?.format || this.webhookFormat || 'generic';
     let eventType = target?.webhook?.eventType || '';
+    let fileConfig = null;
 
-    if (!url && this.webhookConfigPath && fs.existsSync(this.webhookConfigPath)) {
+    if (this.webhookConfigPath && fs.existsSync(this.webhookConfigPath)) {
       try {
-        const cfg = JSON.parse(fs.readFileSync(this.webhookConfigPath, 'utf8'));
-        if (cfg.url) url = cfg.url;
-        if (cfg.secretPath) secretPath = cfg.secretPath;
-        if (cfg.secret) secret = cfg.secret;
-        if (cfg.format) format = cfg.format;
-        if (cfg.eventType) eventType = cfg.eventType;
+        fileConfig = JSON.parse(fs.readFileSync(this.webhookConfigPath, 'utf8'));
+        if (!isObject(fileConfig)) fileConfig = null;
       } catch (err) {
         console.error(`[review-studio] failed to parse webhook config (${this.webhookConfigPath}): ${err?.message || err}`);
+      }
+    }
+
+    if (!url && fileConfig) {
+      if (fileConfig.url) url = fileConfig.url;
+      if (fileConfig.secretPath) secretPath = fileConfig.secretPath;
+      if (fileConfig.secret) secret = fileConfig.secret;
+      if (fileConfig.format) format = fileConfig.format;
+      if (fileConfig.eventType) eventType = fileConfig.eventType;
+    }
+
+    const targetWebhook = isObject(target?.webhook) ? target.webhook : null;
+    const slug = String(payload?.slug || payload?.previewSlug || target?.slug || '').trim();
+    const channelId = String(payload?.channelId || target?.channelId || target?.meta?.channelId || '').trim();
+    const slugRoute =
+      !targetWebhook && slug && isObject(fileConfig?.bySlug) && isObject(fileConfig.bySlug[slug])
+        ? fileConfig.bySlug[slug]
+        : null;
+    const channelRoute =
+      !targetWebhook && channelId && isObject(fileConfig?.byChannelId) && isObject(fileConfig.byChannelId[channelId])
+        ? fileConfig.byChannelId[channelId]
+        : null;
+    const route = slugRoute || channelRoute;
+
+    if (route) {
+      const defaultUrl = url;
+      const routeUrl = route.url || defaultUrl;
+      const canInheritFileSecret = !fileConfig.url || fileConfig.url === routeUrl;
+      const routeHasSecret = Object.hasOwn(route, 'secret') || Object.hasOwn(route, 'secretPath');
+      url = routeUrl;
+      format = route.format || fileConfig.format || format;
+      eventType = route.eventType || fileConfig.eventType || eventType;
+      if (routeHasSecret) {
+        secretPath = route.secretPath || '';
+        secret = route.secret || '';
+      } else if (url !== defaultUrl && !canInheritFileSecret) {
+        secretPath = '';
+        secret = '';
+      } else {
+        if (canInheritFileSecret) {
+          if (!secret && fileConfig.secret) secret = fileConfig.secret;
+          if (!secretPath && fileConfig.secretPath) secretPath = fileConfig.secretPath;
+        }
       }
     }
 
@@ -149,7 +193,7 @@ export class HookRunner {
   }
 
   async deliverWebhook(payload, target = null) {
-    const cfg = this._resolveWebhookConfig(target);
+    const cfg = this._resolveWebhookConfig(target, payload);
     if (!cfg.url) return { sent: false, reason: 'not_configured' };
 
     let parsedUrl;
