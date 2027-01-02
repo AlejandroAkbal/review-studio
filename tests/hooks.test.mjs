@@ -291,6 +291,30 @@ describe('HookRunner webhook security & config resolution', () => {
       fs.writeFileSync(
         cfgPath,
         JSON.stringify({
+          url: `${server.url}/partial-default`,
+          bySlug: { customEvent: { eventType: 'custom.review' } },
+        }),
+      );
+      const partialRunner = new HookRunner({
+        webhookConfigPath: cfgPath,
+        webhookSecret: 'env-secret',
+        webhookFormat: 'openbot',
+      });
+      const partial = await partialRunner.deliverWebhook({ reviewId: 'partial-file-default', slug: 'customEvent' });
+      assert.equal(partial.sent, true);
+      assert.equal(server.requests[1].path, '/partial-default');
+      assert.equal(JSON.parse(server.requests[1].body).type, 'custom.review');
+      const partialRequest = server.requests[1];
+      const partialExpected = `sha256=${crypto
+        .createHmac('sha256', 'env-secret')
+        .update(`${partialRequest.headers['x-openbot-timestamp']}.${partialRequest.headers['x-openbot-delivery-id']}.`, 'utf8')
+        .update(partialRequest.body)
+        .digest('hex')}`;
+      assert.equal(partialRequest.headers['x-openbot-signature'], partialExpected);
+
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({
           url: `${server.url}/file-default`,
           secret: 'file-default-secret',
           bySlug: { fileRoute: { url: `${server.url}/file-default` } },
@@ -298,8 +322,8 @@ describe('HookRunner webhook security & config resolution', () => {
       );
       const fileDefault = await runner.deliverWebhook({ reviewId: 'file-secret-match', slug: 'fileRoute' });
       assert.equal(fileDefault.sent, true);
-      assert.equal(server.requests[1].path, '/file-default');
-      const request = server.requests[1];
+      assert.equal(server.requests[2].path, '/file-default');
+      const request = server.requests[2];
       const expected = `sha256=${crypto
         .createHmac('sha256', 'file-default-secret')
         .update(`${request.headers['x-review-studio-timestamp']}.${request.headers['x-review-studio-delivery-id']}.`, 'utf8')

@@ -165,6 +165,7 @@ export class HookRunner {
       const defaultUrl = url;
       const routeUrl = route.url || defaultUrl;
       const matchesFileDefaultUrl = Boolean(fileConfig.url) && fileConfig.url === routeUrl;
+      const hasFileSecretConfig = Object.hasOwn(fileConfig, 'secret') || Object.hasOwn(fileConfig, 'secretPath');
       const routeHasSecret = Object.hasOwn(route, 'secret') || Object.hasOwn(route, 'secretPath');
       url = routeUrl;
       format = route.format || fileConfig.format || format;
@@ -172,7 +173,7 @@ export class HookRunner {
       if (routeHasSecret) {
         secretPath = route.secretPath || '';
         secret = route.secret || '';
-      } else if (matchesFileDefaultUrl) {
+      } else if (matchesFileDefaultUrl && (hasFileSecretConfig || url !== defaultUrl)) {
         secretPath = fileConfig.secretPath || '';
         secret = fileConfig.secret || '';
       } else if (url !== defaultUrl) {
