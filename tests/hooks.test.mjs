@@ -270,4 +270,78 @@ describe('HookRunner webhook security & config resolution', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('isolates constructor secrets and uses the matching file default secret', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-hooks-'));
+    const server = await createWebhookServer();
+    try {
+      const cfgPath = path.join(dir, 'webhook.json');
+      fs.writeFileSync(cfgPath, JSON.stringify({ bySlug: { external: { url: `${server.url}/external` } } }));
+      const runner = new HookRunner({
+        webhookConfigPath: cfgPath,
+        webhookUrl: `${server.url}/cli-default`,
+        webhookSecret: 'cli-default-secret',
+      });
+
+      const isolated = await runner.deliverWebhook({ reviewId: 'cli-secret-isolation', slug: 'external' });
+      assert.equal(isolated.sent, true);
+      assert.equal(server.requests[0].path, '/external');
+      assert.equal(server.requests[0].headers['x-review-studio-signature'], undefined);
+
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          url: `${server.url}/file-default`,
+          secret: 'file-default-secret',
+          bySlug: { fileRoute: { url: `${server.url}/file-default` } },
+        }),
+      );
+      const fileDefault = await runner.deliverWebhook({ reviewId: 'file-secret-match', slug: 'fileRoute' });
+      assert.equal(fileDefault.sent, true);
+      assert.equal(server.requests[1].path, '/file-default');
+      const request = server.requests[1];
+      const expected = `sha256=${crypto
+        .createHmac('sha256', 'file-default-secret')
+        .update(`${request.headers['x-review-studio-timestamp']}.${request.headers['x-review-studio-delivery-id']}.`, 'utf8')
+        .update(request.body)
+        .digest('hex')}`;
+      assert.equal(request.headers['x-review-studio-signature'], expected);
+    } finally {
+      await server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores prototype-chain values in route maps', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-hooks-'));
+    const server = await createWebhookServer();
+    try {
+      const cfgPath = path.join(dir, 'webhook.json');
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          format: 'openbot',
+          eventType: 'file.event',
+          byChannelId: { 'real-channel': { url: `${server.url}/real` } },
+        }),
+      );
+      const runner = new HookRunner({
+        webhookConfigPath: cfgPath,
+        webhookUrl: `${server.url}/default`,
+        webhookSecret: 'default-secret',
+        webhookFormat: 'generic',
+      });
+
+      const result = await runner.deliverWebhook({ reviewId: 'prototype-route', channelId: '__proto__' });
+
+      assert.equal(result.sent, true);
+      assert.equal(result.format, 'generic');
+      assert.equal(server.requests.length, 1);
+      assert.equal(server.requests[0].path, '/default');
+      assert.equal(JSON.parse(server.requests[0].body).event, 'review.submitted');
+    } finally {
+      await server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

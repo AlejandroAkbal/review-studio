@@ -9,6 +9,10 @@ function isObject(value) {
   return value && typeof value === 'object' && !Array.isArray(value);
 }
 
+function getOwnObject(value, key) {
+  return isObject(value) && Object.hasOwn(value, key) && isObject(value[key]) ? value[key] : null;
+}
+
 export class HookRunner {
   constructor({
     webhookConfigPath = null,
@@ -153,20 +157,14 @@ export class HookRunner {
     const targetWebhook = isObject(target?.webhook) ? target.webhook : null;
     const slug = String(payload?.slug || payload?.previewSlug || target?.slug || '').trim();
     const channelId = String(payload?.channelId || target?.channelId || target?.meta?.channelId || '').trim();
-    const slugRoute =
-      !targetWebhook && slug && isObject(fileConfig?.bySlug) && isObject(fileConfig.bySlug[slug])
-        ? fileConfig.bySlug[slug]
-        : null;
-    const channelRoute =
-      !targetWebhook && channelId && isObject(fileConfig?.byChannelId) && isObject(fileConfig.byChannelId[channelId])
-        ? fileConfig.byChannelId[channelId]
-        : null;
+    const slugRoute = !targetWebhook && slug ? getOwnObject(fileConfig?.bySlug, slug) : null;
+    const channelRoute = !targetWebhook && channelId ? getOwnObject(fileConfig?.byChannelId, channelId) : null;
     const route = slugRoute || channelRoute;
 
     if (route) {
       const defaultUrl = url;
       const routeUrl = route.url || defaultUrl;
-      const canInheritFileSecret = !fileConfig.url || fileConfig.url === routeUrl;
+      const matchesFileDefaultUrl = Boolean(fileConfig.url) && fileConfig.url === routeUrl;
       const routeHasSecret = Object.hasOwn(route, 'secret') || Object.hasOwn(route, 'secretPath');
       url = routeUrl;
       format = route.format || fileConfig.format || format;
@@ -174,14 +172,12 @@ export class HookRunner {
       if (routeHasSecret) {
         secretPath = route.secretPath || '';
         secret = route.secret || '';
-      } else if (url !== defaultUrl && !canInheritFileSecret) {
+      } else if (matchesFileDefaultUrl) {
+        secretPath = fileConfig.secretPath || '';
+        secret = fileConfig.secret || '';
+      } else if (url !== defaultUrl) {
         secretPath = '';
         secret = '';
-      } else {
-        if (canInheritFileSecret) {
-          if (!secret && fileConfig.secret) secret = fileConfig.secret;
-          if (!secretPath && fileConfig.secretPath) secretPath = fileConfig.secretPath;
-        }
       }
     }
 

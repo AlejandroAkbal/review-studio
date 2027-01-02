@@ -173,7 +173,7 @@ Load ESM plugins via `--plugin ./my-plugin.mjs` or save `<data-dir>/review-studi
 }
 ```
 
-`bySlug` matches the review slug. `byChannelId` matches `payload.channelId` or the target's `channelId`. Omitted route fields inherit the top-level defaults when the route uses the default URL. A route with a different URL must provide its own secret or it is sent without an HMAC signature.
+`bySlug` matches the review slug. `byChannelId` matches `payload.channelId` or the target's `channelId`. Omitted route fields inherit the top-level defaults. Secrets inherit only when the route uses a matching default URL. A route with a different URL must provide its own secret or it is sent without an HMAC signature.
 
 ### 4. In-page bridge and HTTP API
 
